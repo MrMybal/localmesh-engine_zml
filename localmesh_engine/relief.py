@@ -81,7 +81,9 @@ def _poids():
 
 
 def disponible() -> bool:
-    return _poids() is not None
+    from .zml_backend import configured
+
+    return configured("moge2_normals") is not None or _poids() is not None
 
 
 def _shim_utils3d() -> None:
@@ -135,6 +137,13 @@ def _charger():
 def normales_des_photos(photos):
     """{rôle: image H x W x 3 dans 0..1} -> {rôle: normales H x W x 3}, dans le
     repère de l'appareil de MoGe (x à droite, y en bas, z vers la scène)."""
+    from .zml_backend import configured
+    from .zml_moge import normal_map
+
+    runtime = configured("moge2_normals")
+    if runtime is not None:
+        return {role: normal_map(runtime, image) for role, image in photos.items()}
+
     import torch
     modele = _charger()
     try:

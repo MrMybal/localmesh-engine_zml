@@ -15,7 +15,6 @@ import math
 from dataclasses import dataclass, field
 from typing import Literal, Optional, Tuple
 
-import cumesh
 import torch
 
 log = logging.getLogger("localmesh_engine.meshops")
@@ -170,7 +169,9 @@ def _weld(vertices: torch.Tensor, faces: torch.Tensor,
     return merged.contiguous(), new_faces[ok].to(torch.int32).contiguous()
 
 
-def _handle(vertices: torch.Tensor, faces: torch.Tensor) -> cumesh.CuMesh:
+def _handle(vertices: torch.Tensor, faces: torch.Tensor):
+    import cumesh
+
     m = cumesh.CuMesh()
     m.init(vertices.contiguous().float(), faces.contiguous().int())
     return m
@@ -349,6 +350,8 @@ def _remove_floaters(
     body_faces = faces[labels.long() == body]
     detached = torch.zeros_like(small)
     if body_faces.shape[0] > 0:
+        import cumesh
+
         bvh = cumesh.cuBVH(vertices.contiguous(), body_faces.contiguous().int())
         _, extent = _aabb(vertices)
         threshold = settings.floater_min_distance * extent
@@ -420,6 +423,8 @@ def _retopologise(
     a simple sqrt - two passes are usually enough.
     """
     quad = settings.topology == "quad"
+    import cumesh
+
     fn = (cumesh.remeshing.remesh_narrow_band_dc_quad if quad
           else cumesh.remeshing.remesh_narrow_band_dc)
 

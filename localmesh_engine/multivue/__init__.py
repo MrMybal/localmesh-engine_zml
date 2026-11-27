@@ -74,18 +74,24 @@ class Poids:
 
     def manquants(self) -> list[str]:
         """Ce qui n'est pas là, en clair, dans l'ordre où on s'en sert."""
+        from ..zml_backend import configured
+
         absents = []
         # Les trois modèles de flux se construisent depuis leur description ;
         # sans elle, le fichier de poids ne sert à rien. Le réseau de champ,
         # lui, se construit avec ses valeurs par défaut : il n'en a pas.
-        for nom, chemin in (("structure multivue", self.structure),
-                            ("forme 512", self.forme_512),
-                            ("forme 1024", self.forme_1024)):
+        for nom, chemin, stage in (
+            ("structure multivue", self.structure, "structure_multiview_flow"),
+            ("forme 512", self.forme_512, "shape_multiview_512"),
+            ("forme 1024", self.forme_1024, "shape_multiview_1024"),
+        ):
+            if configured(stage) is not None:
+                continue
             if not chemin.is_file():
                 absents.append(nom)
             elif not chemin.with_suffix(".json").is_file():
                 absents.append(nom + " (sa description)")
-        if not self.champ.is_file():
+        if not self.champ.is_file() and configured("naf") is None:
             absents.append("réseau de champ")
         return absents
 

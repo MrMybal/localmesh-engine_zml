@@ -10,8 +10,6 @@ import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision import transforms
-from transformers import DINOv3ViTModel
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -381,6 +379,9 @@ class DinoV3ProjFeatureExtractor(nn.Module):
         else:
             self.naf_target_size = tuple(naf_target_size)
         
+        from torchvision import transforms
+        from transformers import DINOv3ViTModel
+
         # Load DINOv3 model (frozen, no trainable params in this module)
         self.model = DINOv3ViTModel.from_pretrained(model_name)
         self.model.eval()
@@ -814,6 +815,9 @@ class DinoV3VaeProjFeatureExtractor(nn.Module):
         self.image_size = image_size
         self.grid_resolution = grid_resolution
         
+        from torchvision import transforms
+        from transformers import DINOv3ViTModel
+
         # --- DINOv3 backbone (frozen) ---
         self.dino_model = DINOv3ViTModel.from_pretrained(dino_model_name)
         self.dino_model.eval()

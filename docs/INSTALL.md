@@ -143,7 +143,7 @@ Third party Linux wheels for the same three extensions exist at
 Back in the root of the repository, `localmesh-engine/`:
 
 ```
-pip install -e .
+pip install -e ".[cuda]"
 pip uninstall -y plyfile
 ```
 

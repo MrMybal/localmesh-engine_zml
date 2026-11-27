@@ -43,7 +43,7 @@ def generer(config, images: dict, graine: int, *, lateralite: str = "auto",
             azimuts: dict | None = None, accord: dict | None = None,
             pas_structure: int | None = None, pas_forme: int | None = None,
             force_imposee: float | None = None,
-            jalon=None):
+            jalon=None, device="cuda", return_latent=False, max_rows=None):
     """Quatre vues détourées, un maillage brut.
 
     `images` porte, par rôle (`front`, `right`, `back`, `left`), un tableau
@@ -75,7 +75,7 @@ def generer(config, images: dict, graine: int, *, lateralite: str = "auto",
     dire("merging views", 0.25)
     cellules = _structure.volume(
         config, _traits.jetons_seuls(traits_512), poids, graine, cotes,
-        r, geometrie, azimuts, force, pas_structure)
+        r, geometrie, azimuts, force, pas_structure, device=device)
 
     # L'ENCODAGE FIN VIENT APRÈS LA STRUCTURE, ET C'EST VOULU. Les traits en
     # 1024 pèsent quatre fois ceux en 512 ; les calculer d'avance les ferait
@@ -86,7 +86,8 @@ def generer(config, images: dict, graine: int, *, lateralite: str = "auto",
     dire("generating shape", 0.45)
     maillage = _forme.maillage(
         config, {512: traits_512, 1024: traits_1024}, cellules, poids,
-        graine, cotes, r, geometrie, azimuts, force, pas_forme)
+        graine, cotes, r, geometrie, azimuts, force, pas_forme,
+        device=device, return_latent=return_latent, max_rows=max_rows)
 
     del traits_512, traits_1024
     gc.collect()

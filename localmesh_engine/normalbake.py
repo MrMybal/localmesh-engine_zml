@@ -7,7 +7,7 @@ chasing on a crown, the grain on a rock. Nothing puts it back. A normal map
 does not restore the geometry - it restores how the surface *responds to light*,
 which is what the eye actually reads at anything other than a silhouette.
 
-This is the standard high-to-low bake from game art, done on the GPU:
+The high-to-low bake follows these steps.
 
 1. rasterise the low mesh **in UV space**, so every texel knows its world
    position and its own tangent frame;
@@ -51,12 +51,14 @@ class BakeReport:
     #: means the object is openwork and the map will be partly flat - which is
     #: correct, and better than confetti.
     pierced: float = 0.0
+    vertex_coverage: float = 0.0
 
     def as_dict(self) -> dict:
         return {
             "size": self.size,
             "coverage_pct": round(self.coverage * 100, 1),
             "pierced_pct": round(self.pierced * 100, 1),
+            "vertex_coverage_pct": round(self.vertex_coverage * 100, 1),
             "faces_high": self.faces_high,
             "faces_low": self.faces_low,
         }
@@ -71,7 +73,7 @@ def _vertex_normals(v: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
 
 
 def _vertex_tangents(v: torch.Tensor, f: torch.Tensor, uv: torch.Tensor,
-                     n: torch.Tensor) -> torch.Tensor:
+                     n: torch.Tensor, *, handedness=False) -> torch.Tensor:
     """Per-vertex tangents from the UV parameterisation (Lengyel's method).
 
     The tangent must come from the UVs, not from an arbitrary axis: it is the
@@ -98,7 +100,15 @@ def _vertex_tangents(v: torch.Tensor, f: torch.Tensor, uv: torch.Tensor,
 
     # Gram-Schmidt against the normal, so T is exactly perpendicular to N.
     acc = acc - n * (n * acc).sum(-1, keepdim=True)
-    return torch.nn.functional.normalize(acc, dim=-1, eps=1e-12)
+    tangent = torch.nn.functional.normalize(acc, dim=-1, eps=1e-12)
+    if not handedness:
+        return tangent
+    bitangent = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) * r[:, None]
+    accumulated = torch.zeros_like(v)
+    accumulated.index_add_(0, idx.reshape(-1), bitangent.repeat_interleave(3, dim=0))
+    sign = (torch.cross(n, tangent, dim=-1) * accumulated).sum(-1, keepdim=True)
+    signs = torch.where(sign < 0, -torch.ones_like(sign), torch.ones_like(sign))
+    return torch.cat((tangent, signs), dim=-1)
 
 
 def _barycentric(p: torch.Tensor, a: torch.Tensor, b: torch.Tensor,
@@ -272,6 +282,35 @@ def repad_atlas(vertices: torch.Tensor, faces: torch.Tensor, uv: torch.Tensor,
     return out
 
 
+def cpu_ray_tracer(vertices, faces):
+    """Embree adapter honoring the hit position, face and depth contract of CuMesh."""
+    import trimesh
+    from trimesh.ray.ray_pyembree import RayMeshIntersector
+
+    model = trimesh.Trimesh(vertices.detach().numpy(), faces.detach().numpy(), process=False)
+    intersector = RayMeshIntersector(model)
+
+    def trace(origins, directions):
+        positions = torch.zeros_like(origins)
+        indices = torch.full((len(origins),), -1, dtype=torch.long)
+        depths = torch.full((len(origins),), float("inf"), dtype=origins.dtype)
+        for start in range(0, len(origins), 65536):
+            batch = slice(start, start + 65536)
+            triangles, rays, points = intersector.intersects_id(
+                origins[batch].numpy(), directions[batch].numpy(),
+                multiple_hits=False, return_locations=True,
+            )
+            if not len(rays):
+                continue
+            rows = torch.from_numpy(rays.astype(np.int64)) + start
+            positions[rows] = torch.from_numpy(points).to(origins.dtype)
+            indices[rows] = torch.from_numpy(triangles.astype(np.int64))
+            depths[rows] = ((positions[rows] - origins[rows]) * directions[rows]).sum(-1)
+        return positions, indices, depths
+
+    return trace
+
+
 def bake(
     high_vertices: torch.Tensor,
     high_faces: torch.Tensor,
@@ -281,6 +320,7 @@ def bake(
     size: int = 2048,
     high_uv: Optional[torch.Tensor] = None,
     transfer: Optional[dict] = None,
+    *, device="cuda",
 ) -> Tuple[Optional[np.ndarray], Optional[BakeReport], dict]:
     """Bake a normal map, and optionally re-project the dense mesh's textures.
 
@@ -292,8 +332,6 @@ def bake(
     exist, still look like textures, and now paint completely the wrong parts
     of the model. Whenever the topology changes, the maps must come with it.
     """
-    import cumesh
-
     from . import uvraster
 
     if low_uv is None:
@@ -303,7 +341,7 @@ def bake(
     # CuMesh does not guarantee which device its outputs land on, and
     # nvdiffrast fails with an opaque CUDAGuardImpl error rather than saying
     # "this tensor is on the CPU". Normalise once, here.
-    dev = torch.device("cuda")
+    dev = torch.device(device)
     high_vertices = high_vertices.to(dev, torch.float32).contiguous()
     high_faces = high_faces.to(dev, torch.int32).contiguous()
     low_vertices = low_vertices.to(dev, torch.float32).contiguous()
@@ -320,7 +358,8 @@ def bake(
     ray_len = extent * _RAY_LENGTH
 
     low_n = _vertex_normals(low_vertices, low_faces)
-    low_t = _vertex_tangents(low_vertices, low_faces, low_uv, low_n)
+    low_t = _vertex_tangents(low_vertices, low_faces, low_uv, low_n,
+                             handedness=dev.type == "cpu")
     high_n = _vertex_normals(high_vertices, high_faces)
 
     # --- 1. rasterise the low mesh in UV space -----------------------------
@@ -334,22 +373,31 @@ def bake(
 
     pos = pos[covered]
     nrm = torch.nn.functional.normalize(nrm[covered], dim=-1, eps=1e-12)
-    tan = torch.nn.functional.normalize(tan[covered], dim=-1, eps=1e-12)
+    tangent_samples = tan[covered]
+    tan = torch.nn.functional.normalize(tangent_samples[:, :3], dim=-1, eps=1e-12)
     tan = torch.nn.functional.normalize(
         tan - nrm * (nrm * tan).sum(-1, keepdim=True), dim=-1, eps=1e-12)
     bit = torch.cross(nrm, tan, dim=-1)
+    if tangent_samples.shape[1] == 4:
+        bit = torch.where(tangent_samples[:, 3:4] < 0, -bit, bit)
 
     # --- 2. shoot at the dense mesh ----------------------------------------
-    bvh = cumesh.cuBVH(high_vertices.contiguous(), high_faces.contiguous().int())
+    if dev.type == "cpu":
+        trace = cpu_ray_tracer(high_vertices, high_faces)
+    else:
+        import cumesh
+
+        bvh = cumesh.cuBVH(high_vertices, high_faces)
+        trace = bvh.ray_trace
     origins = pos + nrm * cage_out
-    hit_pos, face_id, depth = bvh.ray_trace(origins.contiguous(), (-nrm).contiguous())
+    hit_pos, face_id, depth = trace(origins.contiguous(), (-nrm).contiguous())
 
     valid = (face_id >= 0) & (depth < cage_out + ray_len)
     # Concave areas are better reached from the other side.
     missed = ~valid
     if bool(missed.any()):
         o2 = pos[missed] - nrm[missed] * cage_out
-        h2, f2, d2 = bvh.ray_trace(o2.contiguous(), nrm[missed].contiguous())
+        h2, f2, d2 = trace(o2.contiguous(), nrm[missed].contiguous())
         ok2 = (f2 >= 0) & (d2 < cage_out + ray_len)
         idx = torch.nonzero(missed, as_tuple=True)[0][ok2]
         hit_pos[idx] = h2[ok2]
@@ -372,6 +420,29 @@ def bake(
     agreement = (n_hit * nrm).sum(-1)
     pierced = valid & (agreement < _MIN_NORMAL_AGREEMENT)
     valid = valid & (agreement >= _MIN_NORMAL_AGREEMENT)
+    vertex_coverage = 0.0
+    if dev.type == "cpu" and not transfer and not bool(valid.all()):
+        # Recover ray misses from nearby dense vertices whose normals face
+        # the low surface. Keep unmatched texels flat.
+        from scipy.spatial import cKDTree
+
+        tree = cKDTree(high_vertices.numpy())
+        missing = torch.nonzero(~valid, as_tuple=True)[0]
+        repaired = 0
+        for start in range(0, len(missing), 65536):
+            rows = missing[start:start + 65536]
+            _, nearest = tree.query(pos[rows].numpy(), k=min(8, len(high_vertices)),
+                                    distance_upper_bound=cage_out + ray_len, workers=4)
+            neighbors = torch.from_numpy(np.asarray(nearest).reshape(len(rows), -1))
+            candidates = high_n[neighbors.clamp_max(len(high_n) - 1)]
+            facing = (candidates * nrm[rows, None]).sum(-1) >= _MIN_NORMAL_AGREEMENT
+            available = facing & (neighbors < len(high_n))
+            use = available.any(dim=1)
+            choice = available.to(torch.uint8).argmax(dim=1)
+            n_hit[rows[use]] = candidates[use, choice[use]]
+            valid[rows[use]] = True
+            repaired += int(use.sum().item())
+        vertex_coverage = repaired / len(valid)
 
     ts = torch.stack([(n_hit * tan).sum(-1),
                       (n_hit * bit).sum(-1),
@@ -438,7 +509,7 @@ def bake(
     report = BakeReport(size=size, coverage=coverage,
                         faces_high=int(high_faces.shape[0]),
                         faces_low=int(low_faces.shape[0]),
-                        pierced=pierced_ratio)
+                        pierced=pierced_ratio, vertex_coverage=vertex_coverage)
     log.info("normal bake: %dx%d, %.1f%% usable hits, %.1f%% rejected as "
              "through-shell", size, size, coverage * 100, pierced_ratio * 100)
     return rgb, report, transferred

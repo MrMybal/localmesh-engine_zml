@@ -435,7 +435,7 @@ def poids_des_vues(coords, parite, force: float, resolution: int = 16,
 def volume(config, traits: dict, poids, graine: int, parite: dict,
            recette: dict, geometrie: dict | None = None,
            azimuts: dict | None = None, force: float | None = None,
-           pas: int | None = None):
+           pas: int | None = None, *, device="cuda"):
     """Fabriquer le volume de cellules à partir des traits des quatre vues.
 
     `traits` porte, par rôle, le tableau des jetons d'image en 512.
@@ -444,9 +444,11 @@ def volume(config, traits: dict, poids, graine: int, parite: dict,
     La carte est rendue entre les deux modèles : le modèle de flux d'abord, le
     décodeur ensuite. C'est ce qui permet à tout ceci de tenir sur 8 Go.
     """
+    from contextlib import nullcontext
     import numpy as np
     import torch
     import torch.nn.functional as F
+    from ..zml_backend import SparseStructureFlow, configured, structure_decoder
     from safetensors.torch import load_file
 
     models = config.trellis("models")
@@ -457,7 +459,7 @@ def volume(config, traits: dict, poids, graine: int, parite: dict,
     # indice de lot en tête comme le veut le format creux.
     axe = torch.arange(16)
     xyz = torch.stack(torch.meshgrid(axe, axe, axe, indexing="ij"), -1).reshape(-1, 3)
-    coords = torch.cat((torch.zeros((len(xyz), 1), dtype=torch.int64), xyz), 1).int().cuda()
+    coords = torch.cat((torch.zeros((len(xyz), 1), dtype=torch.int64), xyz), 1).int().to(device)
 
     f = FORCE_VISIBILITE if force is None else force
     poids_vue = poids_des_vues(coords, parite, f, 16, azimuts=azimuts)
@@ -468,7 +470,7 @@ def volume(config, traits: dict, poids, graine: int, parite: dict,
 
     projete = globaux = None
     for indice, role in enumerate(ROLES):
-        jetons = torch.from_numpy(traits[role]).cuda()
+        jetons = torch.from_numpy(traits[role]).to(device)
         if jetons.shape != (1, 1029, 1024):
             raise ValueError(
                 "View %s: expected 1029 tokens of 1024 channels, got %s"
@@ -502,25 +504,31 @@ def volume(config, traits: dict, poids, graine: int, parite: dict,
     globaux.div_(len(ROLES))
     del coords, poids_vue
     gc.collect()
-    torch.cuda.empty_cache()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
     # Le modèle de flux, construit sur `meta` puis rempli : c'est ce qui évite
     # d'allouer deux fois ses poids au chargement.
-    params = json.loads(Path(poids.structure).with_suffix(".json").read_text())["args"]
-    with torch.device("meta"):
-        modele = models.SparseStructureFlowModel(**params)
-    modele.load_state_dict(load_file(str(poids.structure)), strict=True, assign=True)
-    materialize_rotary_frequencies(modele)
-    if modele.resolution != 16:
-        raise RuntimeError("Structure model resolution is %s, expected 16"
-                           % modele.resolution)
-    modele = modele.eval().cuda()
+    flow_runtime = configured("structure_multiview_flow")
+    if flow_runtime is not None:
+        modele = SparseStructureFlow(flow_runtime, multiview=True)
+    else:
+        params = json.loads(Path(poids.structure).with_suffix(".json").read_text())["args"]
+        with torch.device("meta"):
+            modele = models.SparseStructureFlowModel(**params)
+        modele.load_state_dict(load_file(str(poids.structure)), strict=True, assign=True)
+        materialize_rotary_frequencies(modele)
+        if modele.resolution != 16:
+            raise RuntimeError("Structure model resolution is %s, expected 16"
+                               % modele.resolution)
+        modele = modele.eval().cuda()
 
     torch.manual_seed(graine)
-    bruit = torch.randn(1, 8, 16, 16, 16).cuda()
+    bruit = torch.randn(1, 8, 16, 16, 16).to(device)
     positif = {"global": globaux, "proj": projete}
     negatif = {k: torch.zeros_like(v) for k, v in positif.items()}
-    with torch.inference_mode():
+    flow_session = modele.sampling() if flow_runtime is not None else nullcontext()
+    with torch.inference_mode(), flow_session:
         # `.samples` : l'echantillonneur rend un objet qui porte aussi ses
         # etats intermediaires. C'est le champ qu'on veut, pas l'objet.
         latent = samplers.FlowEulerGuidanceIntervalSampler(sigma_min=1e-5).sample(
@@ -528,24 +536,31 @@ def volume(config, traits: dict, poids, graine: int, parite: dict,
             **(recette["structure"] if pas is None
                else dict(recette["structure"], steps=pas)),
             dino_lock=0, verbose=False).samples
-    torch.cuda.synchronize()
+    if device == "cuda":
+        torch.cuda.synchronize()
 
     del modele, positif, negatif, globaux, projete, bruit
     gc.collect()
-    torch.cuda.empty_cache()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
     # Le décodeur rend une occupation à 64 ; on la ramène à 32 par un maximum
     # local, qui est la résolution que la cascade de forme attend.
-    decodeur = models.from_pretrained(str(
-        config.MODELS_ROOT / "microsoft" / "TRELLIS-image-large" / "ckpts"
-        / "ss_dec_conv3d_16l8_fp16")).eval().cuda()
+    runtime = configured("structure")
+    if runtime is not None:
+        decodeur = structure_decoder(runtime)
+    else:
+        decodeur = models.from_pretrained(str(
+            config.MODELS_ROOT / "microsoft" / "TRELLIS-image-large" / "ckpts"
+            / "ss_dec_conv3d_16l8_fp16")).eval().cuda()
     with torch.inference_mode():
         occupe = decodeur(latent) > 0
         if tuple(occupe.shape) != (1, 1, 64, 64, 64):
             raise RuntimeError("Structure decoder returned %s" % (tuple(occupe.shape),))
         reduit = F.max_pool3d(occupe.float(), 2, 2) > 0.5
         cellules = torch.argwhere(reduit)[:, [0, 2, 3, 4]].int().contiguous()
-    torch.cuda.synchronize()
+    if device == "cuda":
+        torch.cuda.synchronize()
 
     sortie = cellules.cpu().numpy()
     if not len(sortie):
@@ -557,5 +572,6 @@ def volume(config, traits: dict, poids, graine: int, parite: dict,
 
     del decodeur, latent, occupe, reduit, cellules
     gc.collect()
-    torch.cuda.empty_cache()
+    if device == "cuda":
+        torch.cuda.empty_cache()
     return sortie

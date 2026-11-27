@@ -1,12 +1,13 @@
 from typing import *
+from localmesh_engine.zml_backend import SparseLatentFlow, SparseStructureFlow, configured, sample_flow
+from localmesh_engine.zml_sparse_vae import configured_vae
 import torch
 import torch.nn as nn
 import numpy as np
 from PIL import Image
 from .base import Pipeline
-from . import samplers, rembg
+from . import samplers
 from ..modules.sparse import SparseTensor
-from ..modules import image_feature_extractor
 from ..representations import Mesh, MeshWithVoxel
 
 from .. import models
@@ -15,12 +16,8 @@ import gc
 import os
 from .. import contexte
 import trimesh
-import o_voxel
-import cumesh
 import uvraster
 import cv2
-import flex_gemm
-from flex_gemm.ops.grid_sample import grid_sample_3d
 
 import random
 
@@ -30,6 +27,10 @@ import random
 script_directory = os.path.dirname(os.path.abspath(__file__))
 
 def build_pixal3d_image_cond_model(config: dict):
+    from localmesh_engine.zml_pixal3d import configured_projection
+
+    if (projection := configured_projection(config)) is not None:
+        return projection
     from ..trainers.flow_matching.mixins.image_conditioned_proj import DinoV3ProjFeatureExtractor
     model = DinoV3ProjFeatureExtractor(**config)
     model.eval()
@@ -182,7 +183,7 @@ class Trellis2ImageTo3DPipeline(Pipeline):
 
     def _cleanup_cuda(self):
         gc.collect()
-        if torch.cuda.is_available():
+        if torch.device(self.device).type == "cuda" and torch.cuda.is_available():
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
@@ -260,6 +261,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         return pipeline
             
     def load_moge_model(self):
+        if configured("moge2_camera") is not None:
+            return
         if hasattr(self,'moge_model') and self.moge_model is not None:
             return self.moge_model
         
@@ -351,12 +354,25 @@ class Trellis2ImageTo3DPipeline(Pipeline):
     def load_sparse_structure_model(self):        
         if self.models['sparse_structure_flow_model'] is None:
             print('Loading Sparse Structure model ...')
-            self.models['sparse_structure_flow_model'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['sparse_structure_flow_model']}")
-            self.models['sparse_structure_flow_model'].eval()
-            self.models['sparse_structure_flow_model'].to(self._device)
+            flow_stage = "pixal_structure_flow" if self.isPixal3D else "structure_flow"
+            runtime = configured(flow_stage)
+            if runtime is not None:
+                self.models['sparse_structure_flow_model'] = SparseStructureFlow(
+                    runtime, multiview=self.isPixal3D, stage=flow_stage,
+                )
+            else:
+                self.models['sparse_structure_flow_model'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['sparse_structure_flow_model']}")
+                self.models['sparse_structure_flow_model'].eval()
+                self.models['sparse_structure_flow_model'].to(self._device)
         
         if self.models['sparse_structure_decoder'] is None:  
-            if self.isPixal3D:
+            from localmesh_engine.zml_backend import structure_decoder
+
+            decoder_stage = "pixal_structure" if self.isPixal3D else "structure"
+            runtime = configured(decoder_stage)
+            if runtime is not None:
+                self.models['sparse_structure_decoder'] = structure_decoder(runtime, decoder_stage)
+            elif self.isPixal3D:
                 self.models['sparse_structure_decoder'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['sparse_structure_decoder']}")
             else:
                 self.models['sparse_structure_decoder'] = models.from_pretrained(self._pretrained_args['models']['sparse_structure_decoder'])
@@ -417,7 +433,16 @@ class Trellis2ImageTo3DPipeline(Pipeline):
     def load_image_cond_model(self):
         if self.image_cond_model is None:
             print('Loading Image Cond model ...')
-            self.image_cond_model = getattr(image_feature_extractor, self._pretrained_args['image_cond_model']['name'])(**self._pretrained_args['image_cond_model']['args'])
+            from localmesh_engine.zml_backend import DinoExtractor, configured
+
+            model_config = self._pretrained_args['image_cond_model']
+            runtime = configured("dinov3") if model_config["name"] == "DinoV3FeatureExtractor" else None
+            if runtime is None:
+                from ..modules import image_feature_extractor
+
+                self.image_cond_model = getattr(image_feature_extractor, model_config["name"])(**model_config["args"])
+            else:
+                self.image_cond_model = DinoExtractor(runtime, image_size=model_config["args"].get("image_size", 2048))
             self.image_cond_model.to(self._device)
             
     def unload_image_cond_model(self):
@@ -426,25 +451,33 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             self.image_cond_model = None            
             self._cleanup_cuda()
             
-    def load_shape_slat_flow_model_512(self):        
-        if self.models['shape_slat_flow_model_512'] is None:
-            print('Loading Shape Slat Flow 512 model ...')
-            self.models['shape_slat_flow_model_512'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['shape_slat_flow_model_512']}")
-            self.models['shape_slat_flow_model_512'].eval()
-            self.models['shape_slat_flow_model_512'].to(self._device)
-            
+    def _load_slat_flow(self, key, profile, size):
+        if self.models[key] is not None:
+            return
+        stage = f"{profile}_{size}"
+        if self.isPixal3D:
+            stage = f"pixal_{stage}"
+            profile = f"{profile}_multiview"
+        runtime = configured(stage)
+        if runtime is not None:
+            self.models[key] = SparseLatentFlow(runtime, profile, size, stage=stage)
+            return
+        print(f"Loading {key} ...")
+        self.models[key] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models'][key]}")
+        self.models[key].eval()
+        self.models[key].to(self._device)
+
+    def load_shape_slat_flow_model_512(self):
+        self._load_slat_flow("shape_slat_flow_model_512", "shape", 512)
+
     def unload_shape_slat_flow_model_512(self):
         if self.models['shape_slat_flow_model_512'] is not None:
             del self.models['shape_slat_flow_model_512']
             self.models['shape_slat_flow_model_512'] = None
             self._cleanup_cuda()
             
-    def load_tex_slat_flow_model_512(self):        
-        if self.models['tex_slat_flow_model_512'] is None:
-            print('Loading Texture Slat Flow 512 model ...')
-            self.models['tex_slat_flow_model_512'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['tex_slat_flow_model_512']}")
-            self.models['tex_slat_flow_model_512'].eval()
-            self.models['tex_slat_flow_model_512'].to(self._device)          
+    def load_tex_slat_flow_model_512(self):
+        self._load_slat_flow("tex_slat_flow_model_512", "texture", 512)
 
     def unload_tex_slat_flow_model_512(self):
         if self.models['tex_slat_flow_model_512'] is not None:
@@ -454,6 +487,10 @@ class Trellis2ImageTo3DPipeline(Pipeline):
 
     def load_tex_slat_decoder(self):        
         if self.models['tex_slat_decoder'] is None:
+            vae_stage = "pixal_texture_decode" if self.isPixal3D else "texture_decode"
+            if (native := configured_vae("texture_decode", vae_stage)) is not None:
+                self.models['tex_slat_decoder'] = native
+                return
             print('Loading Texture Slat decoder model ...')
             self.models['tex_slat_decoder'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['tex_slat_decoder']}")
             self.models['tex_slat_decoder'].eval()
@@ -469,6 +506,10 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             
     def load_shape_slat_decoder(self):        
         if self.models['shape_slat_decoder'] is None:
+            vae_stage = "pixal_shape_decode" if self.isPixal3D else "shape_decode"
+            if (native := configured_vae("shape_decode", vae_stage)) is not None:
+                self.models['shape_slat_decoder'] = native
+                return
             print('Loading Shape Slat decoder model ...')
             self.models['shape_slat_decoder'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['shape_slat_decoder']}")
             self.models['shape_slat_decoder'].eval()
@@ -482,12 +523,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             self.models['shape_slat_decoder'] = None
             self._cleanup_cuda()
 
-    def load_shape_slat_flow_model_1024(self):        
-        if self.models['shape_slat_flow_model_1024'] is None:
-            print('Loading Shape Slat Flow 1024 model ...')
-            self.models['shape_slat_flow_model_1024'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['shape_slat_flow_model_1024']}")
-            self.models['shape_slat_flow_model_1024'].eval()
-            self.models['shape_slat_flow_model_1024'].to(self._device)           
+    def load_shape_slat_flow_model_1024(self):
+        self._load_slat_flow("shape_slat_flow_model_1024", "shape", 1024)
 
     def unload_shape_slat_flow_model_1024(self):
         if self.models['shape_slat_flow_model_1024'] is not None:
@@ -495,12 +532,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             self.models['shape_slat_flow_model_1024'] = None
             self._cleanup_cuda()
 
-    def load_tex_slat_flow_model_1024(self):        
-        if self.models['tex_slat_flow_model_1024'] is None:
-            print('Loading Texture Slat Flow 1024 model ...')
-            self.models['tex_slat_flow_model_1024'] = models.from_pretrained(f"{self.path}/{self._pretrained_args['models']['tex_slat_flow_model_1024']}")
-            self.models['tex_slat_flow_model_1024'].eval()
-            self.models['tex_slat_flow_model_1024'].to(self._device)                   
+    def load_tex_slat_flow_model_1024(self):
+        self._load_slat_flow("tex_slat_flow_model_1024", "texture", 1024)
 
     def unload_tex_slat_flow_model_1024(self):
         if self.models['tex_slat_flow_model_1024'] is not None:
@@ -510,6 +543,9 @@ class Trellis2ImageTo3DPipeline(Pipeline):
 
     def load_shape_slat_encoder(self):        
         if self.models['shape_slat_encoder'] is None:
+            if (native := configured_vae("shape_encode")) is not None:
+                self.models['shape_slat_encoder'] = native
+                return
             print('Loading Shape Slat Encoder model ...')
             if getattr(self, 'use_fp8', False):
                 self.models['shape_slat_encoder'] = models.from_pretrained(f"{self.path}/ckpts_fp8/shape_enc_next_dc_f16c32_fp8") 
@@ -609,6 +645,7 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if self.low_vram:
             image_cond_model.to(device)
 
+        coords = coords.to(device)
         orig_grid_res = image_cond_model.grid_resolution
         if grid_resolution_override is not None and grid_resolution_override != orig_grid_res:
             image_cond_model.grid_resolution = grid_resolution_override
@@ -621,16 +658,21 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         cam_angle = torch.tensor([camera_angle_x], device=device)
         dist_tensor = torch.tensor([distance], device=device)
         scale_tensor = torch.tensor([mesh_scale], device=device)
-        z_global, z_proj = image_cond_model(
-            image, camera_angle_x=cam_angle, distance=dist_tensor, mesh_scale=scale_tensor,
-        )
-        grid_res = image_cond_model.grid_resolution
-        z_proj_grid = z_proj.reshape(B, grid_res, grid_res, grid_res, -1)
-        batch_indices = coords[:, 0].long()
-        x_coords = coords[:, 1].long()
-        y_coords = coords[:, 2].long()
-        z_coords = coords[:, 3].long()
-        z_proj_sparse = z_proj_grid[batch_indices, x_coords, y_coords, z_coords]
+        if getattr(image_cond_model, "supports_sparse_projection", False):
+            z_global, z_proj_sparse = image_cond_model(
+                image, camera_angle_x=cam_angle, distance=dist_tensor, mesh_scale=scale_tensor, coords=coords,
+            )
+        else:
+            z_global, z_proj = image_cond_model(
+                image, camera_angle_x=cam_angle, distance=dist_tensor, mesh_scale=scale_tensor,
+            )
+            grid_res = image_cond_model.grid_resolution
+            z_proj_grid = z_proj.reshape(B, grid_res, grid_res, grid_res, -1)
+            batch_indices = coords[:, 0].long()
+            x_coords = coords[:, 1].long()
+            y_coords = coords[:, 2].long()
+            z_coords = coords[:, 3].long()
+            z_proj_sparse = z_proj_grid[batch_indices, x_coords, y_coords, z_coords]
         z_proj_st = SparseTensor(feats=z_proj_sparse, coords=coords)
 
         if grid_resolution_override is not None and grid_resolution_override != orig_grid_res:
@@ -649,6 +691,11 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         
     @torch.no_grad()        
     def get_moge_camera_config(self, image):
+        runtime = configured("moge2_camera")
+        if runtime is not None:
+            from localmesh_engine.zml_moge import camera_parameters
+
+            return camera_parameters(image, runtime)
         from ..utils.camera import get_camera_params_wild_moge
             
         camera_config = get_camera_params_wild_moge(image, self.moge_model)
@@ -816,7 +863,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         sampler_params = {**self.sparse_structure_sampler_params, **sampler_params}
         if self.low_vram:
             flow_model.to(self.device)
-        z_s = self.sparse_structure_sampler.sample(
+        z_s = sample_flow(
+            self.sparse_structure_sampler,
             flow_model,
             noise,
             **cond,
@@ -998,7 +1046,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         sampler_params = {**self.shape_slat_sampler_params, **sampler_params}
         if self.low_vram:
             flow_model.to(self.device)
-        slat = self.shape_slat_sampler.sample(
+        slat = sample_flow(
+            self.shape_slat_sampler,
             flow_model,
             noise,
             **cond,
@@ -1065,7 +1114,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         sampler_params = {**self.shape_slat_sampler_params, **sampler_params}
         if self.low_vram:
             flow_model_lr.to(self.device)
-        slat = self.shape_slat_sampler.sample(
+        slat = sample_flow(
+            self.shape_slat_sampler,
             flow_model_lr,
             noise,
             **lr_cond,
@@ -1135,7 +1185,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         sampler_params = {**self.shape_slat_sampler_params, **sampler_params}
         if self.low_vram:
             flow_model.to(self.device)
-        slat = self.shape_slat_sampler.sample(
+        slat = sample_flow(
+            self.shape_slat_sampler,
             flow_model,
             noise,
             **cond,
@@ -1223,12 +1274,13 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         mean = torch.tensor(self.shape_slat_normalization['mean'])[None].to(shape_slat.device)
         shape_slat = (shape_slat - mean) / std
 
-        in_channels = flow_model.in_channels if isinstance(flow_model, nn.Module) else flow_model[0].in_channels
+        in_channels = flow_model.in_channels if isinstance(flow_model, (nn.Module, SparseLatentFlow)) else flow_model[0].in_channels
         noise = shape_slat.replace(feats=torch.randn(shape_slat.coords.shape[0], in_channels - shape_slat.feats.shape[1]).to(self.device))
         sampler_params = {**self.tex_slat_sampler_params, **sampler_params}
         if self.low_vram:
             flow_model.to(self.device)
-        slat = self.tex_slat_sampler.sample(
+        slat = sample_flow(
+            self.tex_slat_sampler,
             flow_model,
             noise,
             concat_cond=shape_slat,
@@ -1315,7 +1367,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
                 self._cleanup_cuda()                                                         
             out_mesh = []
             for m in meshes:
-                m.fill_holes()
+                if torch.device(self.device).type == "cuda":
+                    m.fill_holes()
                 out_mesh.append(
                     MeshWithVoxel(
                         m.vertices, m.faces,
@@ -1335,7 +1388,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
                 self._cleanup_cuda()                                                         
             out_mesh = []
             for m, v in zip(meshes, tex_voxels):
-                m.fill_holes()
+                if torch.device(self.device).type == "cuda":
+                    m.fill_holes()
                 out_mesh.append(
                     MeshWithVoxel(
                         m.vertices, m.faces,
@@ -1695,12 +1749,14 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             if not self.keep_models_loaded:
                 self.unload_tex_slat_flow_model_1024()               
             
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         if generate_texture_slat:
             out_mesh = self.decode_latent(shape_slat, tex_slat, res, use_tiled=use_tiled)
         else:
             out_mesh = self.decode_latent(shape_slat, None, res, use_tiled=use_tiled)
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         pbar.update(1)              
         if return_latent:
             if generate_texture_slat:
@@ -1771,7 +1827,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         sparse_sampler_prefix = self.GetSamplerName(low_res_sampler_name)
         self.shape_slat_sampler = getattr(samplers, f"Flow{sparse_sampler_prefix}GuidanceIntervalSampler")(**args['shape_slat_sampler']['args'])
             
-        slat = self.shape_slat_sampler.sample(
+        slat = sample_flow(
+            self.shape_slat_sampler,
             flow_model_lr,
             noise,
             **lr_cond,
@@ -1846,7 +1903,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         
         if self.low_vram:
             flow_model.to(self.device)
-        slat = self.shape_slat_sampler.sample(
+        slat = sample_flow(
+            self.shape_slat_sampler,
             flow_model,
             noise,
             **cond,
@@ -1900,7 +1958,7 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         mean = torch.tensor(self.shape_slat_normalization['mean'])[None].to(shape_slat.device)
         shape_slat = (shape_slat - mean) / std
 
-        in_channels = flow_model.in_channels if isinstance(flow_model, nn.Module) else flow_model[0].in_channels
+        in_channels = flow_model.in_channels if isinstance(flow_model, (nn.Module, SparseLatentFlow)) else flow_model[0].in_channels
         noise = shape_slat.replace(feats=torch.randn(shape_slat.coords.shape[0], in_channels - shape_slat.feats.shape[1]).to(self.device))
         sampler_params = {**self.tex_slat_sampler_params, **sampler_params}
         
@@ -1910,7 +1968,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         
         if self.low_vram:
             flow_model.to(self.device)
-        slat = self.tex_slat_sampler.sample(
+        slat = sample_flow(
+            self.tex_slat_sampler,
             flow_model,
             noise,
             concat_cond=shape_slat,
@@ -2098,12 +2157,14 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             if not self.keep_models_loaded:
                 self.unload_tex_slat_flow_model_1024()         
             
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         if generate_texture_slat:
             out_mesh = self.decode_latent(shape_slat, tex_slat, res, use_tiled=use_tiled)
         else:
             out_mesh = self.decode_latent(shape_slat, None, res, use_tiled=use_tiled)
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         pbar.update(1)              
 
         return out_mesh 
@@ -2343,12 +2404,14 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             if pbar is not None:
                 pbar.update(1)
                  
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         if generate_texture_slat:
             out_mesh = self.decode_latent(shape_slat, tex_slat, res, use_tiled=use_tiled)
         else:
             out_mesh = self.decode_latent(shape_slat, None, res, use_tiled=use_tiled)            
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         
         if pbar is not None:
              pbar.update(1)
@@ -2406,7 +2469,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if self.low_vram:
             flow_model.to(self.device)
             
-        z_s = sampler.sample(
+        z_s = sample_flow(
+            sampler,
             flow_model,
             noise,
             conds=conds,
@@ -2606,7 +2670,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if self.low_vram:
             flow_model.to(self.device)
             
-        slat = sampler.sample(
+        slat = sample_flow(
+            sampler,
             flow_model,
             noise,
             conds=conds,
@@ -2686,7 +2751,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if self.low_vram:
             flow_model_lr.to(self.device)
             
-        slat = sampler_lr.sample(
+        slat = sample_flow(
+            sampler_lr,
             flow_model_lr,
             noise,
             conds=lr_conds,
@@ -2763,7 +2829,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if self.low_vram:
             flow_model.to(self.device)
             
-        d_slat = sampler_hr.sample(
+        d_slat = sample_flow(
+            sampler_hr,
             flow_model,
             noise,
             conds=conds,
@@ -2825,7 +2892,7 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         #coords_dev = coords.to(self.device)
         
         # Calculate noise channels: total input - concat cond channels
-        in_channels = flow_model.in_channels if isinstance(flow_model, nn.Module) else flow_model[0].in_channels
+        in_channels = flow_model.in_channels if isinstance(flow_model, (nn.Module, SparseLatentFlow)) else flow_model[0].in_channels
         noise_channels = in_channels - shape_slat.feats.shape[1]
         
         # noise = SparseTensor(
@@ -2849,7 +2916,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if self.low_vram:
             flow_model.to(self.device)
             
-        slat = sampler.sample(
+        slat = sample_flow(
+            sampler,
             flow_model,
             noise,
             conds=conds,
@@ -2880,6 +2948,26 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             self._cleanup_cuda()
             
         return slat
+
+    @torch.inference_mode()
+    def texture_projected_shape(self, shape_slat, views, sampler, sampler_params, *, blend_temperature):
+        """Texture a 1024-grid latent from LocalMesh's projected four-view cascade."""
+        self.switch_samplers(sampler)
+        self.load_image_cond_model()
+        try:
+            conds = {role: self.get_cond([image], 1024) for role, image in views.items()}
+        finally:
+            self.unload_image_cond_model()
+        self.load_tex_slat_flow_model_1024()
+        try:
+            tex_slat = self.sample_tex_slat_multiview(
+                conds, list(views), shape_slat,
+                self.models["tex_slat_flow_model_1024"], sampler_params,
+                blend_temperature=blend_temperature,
+            )
+        finally:
+            self.unload_tex_slat_flow_model_1024()
+        return self.decode_latent(shape_slat, tex_slat, 1024)
 
     def preprocess_mesh(self, mesh: trimesh.Trimesh) -> trimesh.Trimesh:
         """
@@ -2922,7 +3010,9 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         vertices = torch.from_numpy(mesh.vertices).float()
         faces = torch.from_numpy(mesh.faces).long()
         
-        voxel_indices, dual_vertices, intersected = o_voxel.convert.mesh_to_flexible_dual_grid(
+        from o_voxel.convert import mesh_to_flexible_dual_grid
+
+        voxel_indices, dual_vertices, intersected = mesh_to_flexible_dual_grid(
             vertices.cpu(), faces.cpu(),
             grid_size=resolution,
             aabb=[[-0.5,-0.5,-0.5],[0.5,0.5,0.5]],
@@ -2985,6 +3075,9 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         faces = mesh.faces
         normals = np.asarray(mesh.vertex_normals).copy()
         
+        import cumesh
+        from flex_gemm.ops.grid_sample import grid_sample_3d
+
         vertices_torch = torch.from_numpy(vertices).float().cuda()
         faces_torch = torch.from_numpy(faces).int().cuda()
         if hasattr(mesh, 'visual') and hasattr(mesh.visual, 'uv') and mesh.visual.uv is not None:
@@ -3135,7 +3228,7 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         )
         
         attrs = torch.zeros(texture_size, texture_size, pbr_voxel.shape[1], device=self.device)
-        attrs[mask] = flex_gemm.ops.grid_sample.grid_sample_3d(
+        attrs[mask] = grid_sample_3d(
             pbr_voxel.feats,
             pbr_voxel.coords,
             shape=torch.Size([*pbr_voxel.shape, *pbr_voxel.spatial_shape]),
@@ -3273,7 +3366,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if max_tex_tokens and resolution == 1024 and n_jetons > max_tex_tokens:
             print("[LocalMesh] texture : au-dela du plafond, DiT 512")
             del shape_slat
-            torch.cuda.empty_cache()
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.empty_cache()
             resolution = 512
             shape_slat = self.encode_shape_slat(mesh, resolution)
 
@@ -3319,9 +3413,11 @@ class Trellis2ImageTo3DPipeline(Pipeline):
                 # sur une carte de 8 Go.
                 self.unload_tex_slat_flow_model_1024()
 
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         pbr_voxel = self.decode_tex_slat(tex_slat)
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         
         out_mesh, baseColorTexture, metallicRoughnessTexture = self.postprocess_mesh(mesh, pbr_voxel, resolution, texture_size, texture_alpha_mode, double_side_material, bake_on_vertices, use_custom_normals, mesh_cluster_threshold_cone_half_angle_rad, inpainting)
         return out_mesh, baseColorTexture, metallicRoughnessTexture
@@ -3440,9 +3536,11 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             if not self.keep_models_loaded:
                 self.unload_shape_slat_flow_model_1024()
                 
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         pbr_voxel = self.decode_tex_slat(tex_slat)
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         
         out_mesh, baseColorTexture, metallicRoughnessTexture = self.postprocess_mesh(mesh, pbr_voxel, resolution, texture_size, texture_alpha_mode, double_side_material, bake_on_vertices, use_custom_normals, mesh_cluster_threshold_cone_half_angle_rad, inpainting)
         return out_mesh, baseColorTexture, metallicRoughnessTexture        
@@ -3451,7 +3549,9 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         vertices = torch.from_numpy(mesh.vertices).float()
         faces = torch.from_numpy(mesh.faces).long()
         
-        voxel_indices, dual_vertices, intersected = o_voxel.convert.mesh_to_flexible_dual_grid(
+        from o_voxel.convert import mesh_to_flexible_dual_grid
+
+        voxel_indices, dual_vertices, intersected = mesh_to_flexible_dual_grid(
             vertices.cpu(), faces.cpu(),
             grid_size=resolution,
             aabb=[[-0.5,-0.5,-0.5],[0.5,0.5,0.5]],
@@ -3545,7 +3645,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         sampler_params = {**self.shape_slat_sampler_params, **sampler_params}
         if self.low_vram:
             flow_model.to(self.device)
-        slat = self.shape_slat_sampler.sample(
+        slat = sample_flow(
+            self.shape_slat_sampler,
             flow_model,
             noise,
             **cond,
@@ -3717,12 +3818,14 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             if not self.keep_models_loaded:
                 self.unload_tex_slat_flow_model_1024()                 
                 
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         if generate_texture_slat:
             out_mesh = self.decode_latent(shape_slat, tex_slat, res, use_tiled=use_tiled)
         else:
             out_mesh = self.decode_latent(shape_slat, None, res, use_tiled=use_tiled)
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
         
         if return_latent:
             if generate_texture_slat:
@@ -3803,7 +3906,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if not self.keep_models_loaded:
             self.unload_sparse_structure_model()         
         del cond_ss
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
 
         # ---- Stage 2: Shape LR 512 (proj) ----
         image_cond_model = self.load_pixal3d_image_cond_shape_512()
@@ -3824,7 +3928,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if not self.keep_models_loaded:
             self.unload_shape_slat_flow_model_512()        
         del cond_shape_lr
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
 
         # ---- Stage 3a: Upsample LR → HR ----
         self.load_shape_slat_decoder()
@@ -3854,8 +3959,10 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             actual_hr_resolution -= 128
 
         actual_grid_res = actual_hr_resolution // 16
+        hr_coords_unique = hr_coords_unique.to(self.device)
         del lr_slat, hr_coords, quant_coords
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
 
         # ---- Stage 3b: Shape HR (proj) ----
         image_cond_model = self.load_pixal3d_image_cond_shape_1024()
@@ -3881,7 +3988,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         flow_model_hr = self.models['shape_slat_flow_model_1024']
         if self.low_vram:
             flow_model_hr.to(self.device)
-        hr_slat = self.shape_slat_sampler.sample(
+        hr_slat = sample_flow(
+            self.shape_slat_sampler,
             flow_model_hr,
             noise_hr,
             **cond_shape_hr,
@@ -3898,7 +4006,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         if not self.keep_models_loaded:
             self.unload_shape_slat_flow_model_1024()        
         del cond_shape_hr, noise_hr, hr_slat, hr_coords_unique
-        torch.cuda.empty_cache()
+        if torch.device(self.device).type == "cuda":
+            torch.cuda.empty_cache()
 
         if generate_texture_slat:
             # ---- Stage 4: Texture (proj) ----
@@ -3927,7 +4036,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
                 self.unload_tex_slat_flow_model_1024()             
             
             del cond_tex
-            torch.cuda.empty_cache()
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.empty_cache()
 
         # ---- Stage 5: Decode ----
         res = actual_hr_resolution

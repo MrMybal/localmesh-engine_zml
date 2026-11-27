@@ -7,6 +7,11 @@ from PIL import Image
 
 class BiRefNet:
     def __init__(self, model_name: str = "ZhengPeng7/BiRefNet"):
+        from localmesh_engine.zml_backend import configured
+
+        self.native = configured("birefnet_hr")
+        if self.native is not None:
+            return
         self.model = AutoModelForImageSegmentation.from_pretrained(
             model_name, trust_remote_code=True
         )
@@ -20,15 +25,23 @@ class BiRefNet:
         )
     
     def to(self, device: str):
-        self.model.to(device)
+        if self.native is None:
+            self.model.to(device)
 
     def cuda(self):
-        self.model.cuda()
+        if self.native is None:
+            self.model.cuda()
 
     def cpu(self):
-        self.model.cpu()
+        if self.native is None:
+            self.model.cpu()
         
     def __call__(self, image: Image.Image) -> Image.Image:
+        if self.native is not None:
+            from localmesh_engine.matting import native_alpha
+
+            image.putalpha(native_alpha(self.native, image))
+            return image
         image_size = image.size
         input_images = self.transform_image(image).unsqueeze(0).to("cuda")
         # Prediction

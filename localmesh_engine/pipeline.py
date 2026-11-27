@@ -24,6 +24,9 @@ import torch  # noqa: E402  (must follow bootstrap)
 from PIL import Image  # noqa: E402
 
 from .meshops import FinishSettings, finish  # noqa: E402
+from .zml_backend import (  # noqa: E402
+    PROJECTED_PORTABLE_STAGES, active_runtime, check_portable_stages,
+)
 
 log = logging.getLogger("localmesh_engine.pipeline")
 
@@ -206,7 +209,7 @@ def _plafond_de_faces() -> int:
         go = 8.0
     return max(PLAFOND_FACES_MINI, int(FACES_PAR_GO * go))
 
-Detail = Literal["draft", "standard", "high", "max"]
+Detail = Literal["draft", "standard", "high", "max", "extreme"]
 ProgressFn = Callable[[str, float], None]
 
 
@@ -439,11 +442,13 @@ class GenerateResult:
     #: rien peint (sautee, echouee, 0 %) : il n'y a pas de seconde version, et
     #: c'est ce champ, pas une note ni `stages`, qui le dit a l'interface.
     glb_ai: Optional[Path] = None
+    quad_obj: Optional[Path] = None
 
     def as_dict(self) -> dict:
         return {
             "glb": str(self.glb_path),
             "glb_ai": str(self.glb_ai) if self.glb_ai else None,
+            "quad_obj": str(self.quad_obj) if self.quad_obj else None,
             "thumbnail": str(self.thumbnail) if self.thumbnail else None,
             "seed": self.seed,
             "detail": self.detail,
@@ -729,6 +734,8 @@ class Engine:
     one job at a time. Concurrency is handled by the job queue above it."""
 
     def __init__(self, weights: Path | None = None, low_vram: bool | None = None):
+        self.zml_runtime = active_runtime()
+        self.portable = self.zml_runtime is not None and self.zml_runtime.backend != "cuda"
         self.weights = Path(weights or config.TRELLIS_WEIGHTS)
         self._pipeline = None
         self._loaded_at: float | None = None
@@ -740,7 +747,9 @@ class Engine:
         #: appliquee ailleurs.
         self._active: str = "trellis2"
 
-        if low_vram is None:
+        if self.portable:
+            low_vram = True
+        elif low_vram is None:
             # LA DECISION SE PREND SUR CE QUI EST LIBRE, PAS SUR CE QUE LA
             # CARTE VAUT.
             #
@@ -819,12 +828,13 @@ class Engine:
         Trellis2ImageTo3DPipeline = config.trellis(
             "pipelines").Trellis2ImageTo3DPipeline
 
-        from . import patches
-        patches.apply()
-        from . import leurre_nvdiffrast as _leurre
-        _leurre.verifier()      # le journal dit quel nvdiffrast est monté
-        from . import leurre_plyfile as _leurre_ply
-        _leurre_ply.verifier()  # et si plyfile ou un autre paquet interdit l'est
+        if not self.portable:
+            from . import patches
+            patches.apply()
+            from . import leurre_nvdiffrast as _leurre
+            _leurre.verifier()
+            from . import leurre_plyfile as _leurre_ply
+            _leurre_ply.verifier()
 
         config_name = _write_local_pipeline_config(self.weights)
         # The vendored pipeline loads each sub-model on demand and takes extra
@@ -860,7 +870,9 @@ class Engine:
         # inattendue. La verification compte parce que `models.from_pretrained`
         # charge en `strict=False` : un mauvais fichier passerait en silence.
         pipe.use_fp8 = True
-        if not self.low_vram:
+        if self.portable:
+            pipe._device = torch.device("cpu")
+        elif not self.low_vram:
             pipe.cuda()
         else:
             # En low_vram les poids restent sur le CPU et chaque etage est
@@ -883,7 +895,8 @@ class Engine:
     def unload(self):
         self._pipeline = None
         gc.collect()
-        torch.cuda.empty_cache()
+        if not self.portable:
+            torch.cuda.empty_cache()
 
     # -- generation ---------------------------------------------------------
 
@@ -906,6 +919,8 @@ class Engine:
         echantillonne NVML au niveau de la carte, comme la conversion le
         faisait deja de son cote.
         """
+        if self.portable:
+            return self._generate(settings, out_dir, progress, should_cancel, on_preview)
         from . import vrammetre
 
         with vrammetre.Metre() as metre:
@@ -970,6 +985,10 @@ class Engine:
         was_loaded = self.loaded
 
         uses_pixal = settings.detail in config.PIXAL3D_PRESETS
+        r = config.recette(settings.detail)
+        if self.portable:
+            check_portable_stages(self.zml_runtime, pixal=uses_pixal)
+            notes.append("Géométrie CPU, cuisson PBR depuis le volume généré.")
         pipe = self.load(lambda s, f: step(s, f * 0.05),
                          model="pixal3d" if uses_pixal else "trellis2")
         timer.mark("load")
@@ -978,7 +997,6 @@ class Engine:
         # LE PALIER DECIDE, sauf si l'appelant a explicitement demande autre
         # chose. Un seul endroit resout les deux cas, et tout ce qui suit lit
         # `r` : plus aucun reglage de qualite ne se decide en aval.
-        r = config.recette(settings.detail)
         pipeline_type = r.pipeline_type
         sampler = settings.sampler or r.sampler
         pas_structure = settings.steps_structure or r.steps_structure
@@ -1052,7 +1070,7 @@ class Engine:
         # retour de `generate()` : il etait donc sous TOUS les pics, y compris
         # celui de la texturation, qui est le plus haut de la chaine. Il a fini
         # son travail ici, quelques lignes plus haut.
-        if self.low_vram:
+        if self.low_vram and not self.portable:
             matting.liberer()
 
         # DE QUEL COTE LES DEUX PROFILS ONT ETE PRIS : MESURE, PAS SUPPOSE.
@@ -1078,8 +1096,13 @@ class Engine:
         #: que le choix binaire et on jetait les angles. Voir l'en-tête de
         #: `multivue/cameras.py` pour ce que ça coûtait.
         azimuts_mv = None
-        if (vues_pil and _multivue_porte(len(vues_pil), settings, geo_vues)
-                and getattr(settings, "lateralite", "auto") == "auto"):
+        projected = bool(vues_pil) and not uses_pixal and _multivue_porte(len(vues_pil), settings, geo_vues)
+        if self.portable and not uses_pixal:
+            if projected and settings.chemin_mv != "porte":
+                projected = PROJECTED_PORTABLE_STAGES <= self.zml_runtime.stages.keys()
+            check_portable_stages(self.zml_runtime, r.pipeline_type, projected=projected)
+        if (projected and getattr(settings, "lateralite", "auto") == "auto"
+                and (not self.portable or "da3_base" in self.zml_runtime.stages)):
             from .multivue import cotes as _cotes
             if _cotes.disponible(config):
                 step("checking the two profiles", 0.10)
@@ -1162,6 +1185,7 @@ class Engine:
                 "guidance_strength": guidage_texture},
         )
 
+        max_tokens = self.zml_runtime.max_sparse_rows if self.portable else _plafond_de_tokens()
         with _stage_previews(pipe, out_dir, step, on_preview):
             if uses_pixal:
                 # Pixal3D projects the photo's pixels onto the volume, so it
@@ -1188,8 +1212,9 @@ class Engine:
                 meshes = pipe.run_pixal3d(
                     image=image, camera_params=camera, num_samples=1, seed=seed,
                     pipeline_type=pipeline_type, generate_texture_slat=True,
+                    max_num_tokens=max_tokens if self.portable else 49_152,
                     **sampler_params)
-            elif vues_pil and _multivue_porte(len(vues_pil), settings, geo_vues):
+            elif projected:
                 # LE CHEMIN PORTE. Chaque vue est projetee sur la grille par
                 # sa camera, et un modele entraine pour cette fusion decide,
                 # au lieu d'une moyenne ponderee par la position supposee de
@@ -1227,9 +1252,12 @@ class Engine:
                     decision_mesuree=cotes_mesures, geometrie=cadre,
                     azimuts=azimuts_mv,
                     force_imposee=getattr(settings, "force_mv", None),
-                    pas_structure=r.steps_structure,
-                    pas_forme=max(1, r.steps_shape // 2),
-                    jalon=step)
+                    pas_structure=pas_structure if self.portable else r.steps_structure,
+                    pas_forme=max(1, (pas_forme if self.portable else r.steps_shape) // 2),
+                    jalon=step,
+                    device="cpu" if self.portable else "cuda",
+                    return_latent=self.portable,
+                    max_rows=max_tokens if self.portable else None)
                 log.info("multi-vue porte : %d cellules, lateralite %s, "
                          "force %.1f (%s)",
                          mesure_mv["cellules"],
@@ -1301,9 +1329,19 @@ class Engine:
                 # depassement est souvent de quelques pour cent : le feu
                 # tricolore sort a 8 234 430 faces contre 7 995 605.
                 from .multivue import budget as _mv_budget
-                maillage_mv, _reduit = _mv_budget.reduire_si_trop_lourd(
-                    maillage_mv, _plafond_de_faces(), notes)
-                meshes = [maillage_mv]
+                if self.portable:
+                    photos = {"front": image, **{
+                        _NOM_DU_ROLE[angle]: vue for angle, vue in vues_pil.items()
+                    }}
+                    meshes = pipe.texture_projected_shape(
+                        maillage_mv, photos, sampler,
+                        sampler_params["tex_slat_sampler_params"],
+                        blend_temperature=_melange_multivue(),
+                    )
+                else:
+                    maillage_mv, _reduit = _mv_budget.reduire_si_trop_lourd(
+                        maillage_mv, _plafond_de_faces(), notes)
+                    meshes = [maillage_mv]
                 del images_mv
             elif vues_pil:
                 # PLUSIEURS COTES : `run_multiview`, la voie native de
@@ -1327,13 +1365,14 @@ class Engine:
                 # routes ecrivaient la meme note, mot pour mot : personne ne
                 # pouvait savoir que la fonction vedette de la 3.5 n'avait
                 # pas servi.
-                _raison = _pourquoi_pas_le_chemin_porte(len(vues_pil), settings)
+                _raison = ("Le backend portable utilise la fusion spatiale TRELLIS.2."
+                           if self.portable else _pourquoi_pas_le_chemin_porte(len(vues_pil), settings))
                 if _raison:
                     log.warning("chemin porte ecarte : %s", _raison)
                     notes.append(_raison)
                 meshes = pipe.run_multiview(
                     front=image,
-                    generate_texture_slat=False,
+                    generate_texture_slat=self.portable,
                     blend_temperature=_melange_multivue(),
                     right=vues_pil.get("droite"),
                     left=vues_pil.get("gauche"),
@@ -1346,7 +1385,7 @@ class Engine:
                     dino_substeps=settings.dino_substeps,
                     dino_foundation_cap=settings.dino_foundation_cap,
                     sparse_structure_resolution=settings.structure_resolution,
-                    max_num_tokens=_plafond_de_tokens(),
+                    max_num_tokens=max_tokens,
                     hole_fill_algorithm=settings.hole_fill,
                     **sampler_params,
                 )
@@ -1379,20 +1418,31 @@ class Engine:
                     pbar=pbar,
                     pipeline_type=pipeline_type,
                     sampler=sampler,
-                    generate_texture_slat=False,
+                    generate_texture_slat=self.portable,
                     dino_lock=settings.dino_lock,
                     dino_substeps=settings.dino_substeps,
                     dino_foundation_cap=settings.dino_foundation_cap,
                     sparse_structure_resolution=settings.structure_resolution,
-                    max_num_tokens=_plafond_de_tokens(),
+                    max_num_tokens=max_tokens,
                     hole_fill_algorithm=settings.hole_fill,
                     **sampler_params,
                 )
         comfy_shim.set_progress_sink(None)
         mesh = meshes[0]
+        quad_geometry = None
         timer.mark("sample")
 
-        if uses_pixal:
+        if self.portable:
+            from .portable_mesh import bake_pbr
+
+            step("baking PBR materials", 0.70)
+            glb, finish_report, quad_geometry = bake_pbr(
+                mesh, cote_atlas, cible_triangles, finish=settings.finish,
+                bake_normals=settings.bake_normal_map,
+            )
+            chemin = "portable_pbr"
+            del mesh, meshes
+        elif uses_pixal:
             # PIXAL3D GARDE L'ANCIEN CHEMIN, et c'est definitif. Il projette
             # les traits de la photo dans le volume ; `texture_mesh`
             # regenererait ce qu'il vient d'aller chercher. Le noeud du banc
@@ -1554,12 +1604,13 @@ class Engine:
         # maillage de 283 000 sommets) qui casse les coutures UV et donne la
         # mosaique. On ne la laisse tourner que si l'artiste a demande une
         # chose qu'elle seule sait faire : des quads, ou un remaillage force.
-        reglages = settings
-        if chemin == "texture_mesh" and not (
-                settings.finish.topology == "quad" or settings.finish.force_remesh):
-            reglages = replace(settings,
-                               finish=replace(settings.finish, target_faces=None))
-        glb, finish_report = self._finish_scene(glb, reglages, step)
+        if not self.portable:
+            reglages = settings
+            if chemin == "texture_mesh" and not (
+                    settings.finish.topology == "quad" or settings.finish.force_remesh):
+                reglages = replace(settings,
+                                   finish=replace(settings.finish, target_faces=None))
+            glb, finish_report = self._finish_scene(glb, reglages, step)
 
         # `_repad_atlas` repare les mouchetures que `to_glb` laisse dans les
         # gouttieres entre iles UV. Sur le chemin `texture_mesh`,
@@ -1578,7 +1629,7 @@ class Engine:
         # le chemin `texture_mesh` : le repli `to_glb` et Pixal3D ont d'autres
         # UV, et leur texture ne vient pas d'ici.
         compagnon_ai = None
-        if chemin == "texture_mesh" and getattr(settings, "projection_texture", True):
+        if (chemin == "texture_mesh" or (self.portable and not uses_pixal)) and settings.projection_texture:
             # TRACE, sous drapeau : l'objet tel qu'il etait AVANT la projection,
             # pour comparer les deux sur le meme maillage. Rien sans le drapeau.
             # Pas dans le repere du modele livre ; le compagnon .ai.glb, lui, l'est.
@@ -1589,7 +1640,7 @@ class Engine:
                     log.warning("trace avant projection non deposee : %s", exc)
             compagnon_ai = self._projeter_photos(
                 glb, image, vues_pil, alphas_prep, azimuts_mv, cotes_mesures,
-                settings, step, notes)
+                settings, step, notes, device="cpu" if self.portable else "cuda")
             timer.mark("projection")
 
         glb = self._orient_and_scale(glb, settings)
@@ -1645,6 +1696,16 @@ class Engine:
         # modeles deja sur le disque au moment de les exporter.
         glb.export(provisoire)
         provisoire.replace(out_path)
+        quad_obj = None
+        if quad_geometry is not None:
+            import trimesh
+            from .cpu_retopology import triangulate, write_obj
+
+            vertices, quads = quad_geometry
+            quad_mesh = trimesh.Trimesh(vertices, triangulate(quads), process=False)
+            self._orient_and_scale(quad_mesh, settings)
+            quad_obj = out_path.with_suffix(".obj")
+            write_obj(quad_obj, quad_mesh.vertices, quads)
         # LE COMPAGNON, APRES LE LIVRABLE ET JAMAIS A SA PLACE. Compte dans
         # « finish » : ce sont de vraies secondes du travail, et l'estimation
         # se cale sur cette tranche.
@@ -1676,7 +1737,7 @@ class Engine:
             # Personne ne lit ce nom : le chemin voyage dans le résultat.
             thumb = preview_mod.render_turntable(
                 out_path, out_path.with_suffix(".png"),
-                views=(30.0,), resolution=384)
+                views=(30.0,), resolution=384, device="cpu" if self.portable else "cuda")
         except Exception as exc:
             log.warning("thumbnail failed: %s", exc)
 
@@ -1700,7 +1761,8 @@ class Engine:
         verts = int(sum(len(g.vertices) for g in _geometries(glb)))
 
         gc.collect()
-        torch.cuda.empty_cache()
+        if not self.portable:
+            torch.cuda.empty_cache()
         step("done", 1.0)
 
         stages = timer.durations()
@@ -1709,13 +1771,14 @@ class Engine:
         return GenerateResult(
             glb_path=out_path,
             glb_ai=glb_ai,
+            quad_obj=quad_obj,
             thumbnail=thumb,
             seed=seed,
             detail=settings.detail,
             faces=faces,
             vertices=verts,
             duration_s=time.time() - t0,
-            peak_vram_gb=torch.cuda.max_memory_allocated() / 1024 ** 3,
+            peak_vram_gb=0.0 if self.portable else torch.cuda.max_memory_allocated() / 1024 ** 3,
             file_size_mb=out_path.stat().st_size / 1024 ** 2,
             finish_report=finish_report,
             stages=stages,
@@ -2040,7 +2103,7 @@ class Engine:
 
     @staticmethod
     def _projeter_photos(glb, image, vues_pil, alphas_prep, azimuts_mv,
-                         cotes_mesures, settings, step, notes):
+                         cotes_mesures, settings, step, notes, *, device="cuda"):
         """Recopier les vrais pixels des photos sur la texture. Voir `projection`.
 
         UN ECHEC N'EST JAMAIS FATAL : la texture dessinee est deja la, complete.
@@ -2087,12 +2150,14 @@ class Engine:
         # ne repeint jamais l'ancienne, qui reste donc la texture de l'IA
         # intacte. Une copie couterait 64 Mo de plus en 4096 pour rien.
         avant = projection._texture_de(cibles[0])
-        remaillage.purger()
+        if device == "cuda":
+            remaillage.purger()
         step("projection de la photo", 0.91)
         try:
             rapport = projection.projeter(
                 cibles[0], preparees=preparees, azimuts=azimuts,
-                cotes_surs=cotes_surs, jalon=lambda f: step("projection de la photo", 0.91 + 0.04 * f))
+                cotes_surs=cotes_surs, device=device,
+                jalon=lambda f: step("projection de la photo", 0.91 + 0.04 * f))
         except JobCancelled:
             raise
         except Exception as exc:                              # noqa: BLE001
@@ -2102,7 +2167,8 @@ class Engine:
                          f"dessinée est gardée. Cause : {exc}")
             return None
         finally:
-            remaillage.purger()
+            if device == "cuda":
+                remaillage.purger()
         notes.append(f"photo projetée sur {rapport.couverture:.0f}% "
                      "de la surface texturée")
         # A 0 % les deux textures sont la meme : un compagnon n'offrirait

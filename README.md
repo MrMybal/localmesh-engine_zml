@@ -234,6 +234,9 @@ before the engine starts.
 
 ## Use
 
+To run supported inference stages through ZML, see
+[LocalMesh with ZML](docs/ZML.md).
+
 ```bash
 # one photograph
 python -m localmesh_engine photo.png --to out/

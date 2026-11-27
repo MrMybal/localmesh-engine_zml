@@ -6,8 +6,26 @@ Uses the installed extractor without modifying the installed runtime.
 """
 import os
 import torch
-from o_voxel.convert import flexible_dual_grid_to_mesh
-from o_voxel.convert import tiled_flexible_dual_grid_to_mesh as _legacy_tiled_mesh
+
+
+def flexible_dual_grid_to_mesh(coords, dual_vertices, intersected_flag, split_weight,
+                               *, aabb, grid_size, train=False):
+    if coords.device.type == "cpu":
+        if train or split_weight is None:
+            raise ValueError("CPU dual grid extraction supports weighted inference")
+        from .portable_mesh import extract_dual_grid
+
+        vertices, faces = extract_dual_grid(
+            coords.detach().numpy(), dual_vertices.detach().float().numpy(),
+            intersected_flag.detach().numpy(), split_weight.detach().float().numpy(),
+            aabb=aabb, grid_size=grid_size,
+        )
+        return torch.from_numpy(vertices), torch.from_numpy(faces)
+
+    from o_voxel.convert import flexible_dual_grid_to_mesh as extract_cuda
+
+    return extract_cuda(coords, dual_vertices, intersected_flag, split_weight,
+                        aabb=aabb, grid_size=grid_size, train=train)
 
 
 @torch.no_grad()
@@ -15,8 +33,14 @@ def tiled_flexible_dual_grid_to_mesh(
     coords, dual_vertices, intersected_flag, split_weight,
     aabb, grid_size, tile_size=128, overlap=1, train=False,
 ):
+    if coords.device.type == "cpu":
+        return flexible_dual_grid_to_mesh(
+            coords, dual_vertices, intersected_flag, split_weight,
+            aabb=aabb, grid_size=grid_size, train=train)
     if os.environ.get('LUMENGEN_FIX_TILED_MESH', '1') == '0':
-        return _legacy_tiled_mesh(
+        from o_voxel.convert import tiled_flexible_dual_grid_to_mesh as legacy_tiled_mesh
+
+        return legacy_tiled_mesh(
             coords, dual_vertices, intersected_flag, split_weight,
             aabb=aabb, grid_size=grid_size, tile_size=tile_size,
             overlap=overlap, train=train,

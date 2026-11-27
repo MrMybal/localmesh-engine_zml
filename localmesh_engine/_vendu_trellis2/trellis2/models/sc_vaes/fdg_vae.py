@@ -18,9 +18,9 @@ from .sparse_unet_vae import (
     chunked_apply,
 )
 from ...representations import Mesh
-from o_voxel.convert import flexible_dual_grid_to_mesh
-# 3.3 : un proprietaire par quad aux frontieres des tuiles (voir owned_tiled_mesh).
-from localmesh_engine.owned_tiled_mesh import tiled_flexible_dual_grid_to_mesh
+from localmesh_engine.owned_tiled_mesh import (
+    flexible_dual_grid_to_mesh, tiled_flexible_dual_grid_to_mesh,
+)
 
 
 class FlexiDualGridVaeEncoder(SparseUnetVaeEncoder):
@@ -116,38 +116,40 @@ class FlexiDualGridVaeDecoder(SparseUnetVaeDecoder):
         else:
             out_list = list(decoded) if isinstance(decoded, tuple) else [decoded]
             h = out_list[0]
-            if self.low_vram:
-                vertices_feats = chunked_apply(lambda t: (1 + 2 * self.voxel_margin) * F.sigmoid(t[..., 0:3]) - self.voxel_margin, h.feats, self.chunk_size)
-                vertices = h.replace(vertices_feats)
-                intersected = h.replace(h.feats[..., 3:6] > 0)
-                quad_lerp_feats = chunked_apply(lambda t: F.softplus(t[..., 6:7]), h.feats, self.chunk_size)
-                quad_lerp = h.replace(quad_lerp_feats)
-            else:
-                vertices = h.replace((1 + 2 * self.voxel_margin) * F.sigmoid(h.feats[..., 0:3]) - self.voxel_margin)
-                intersected = h.replace(h.feats[..., 3:6] > 0)
-                quad_lerp = h.replace(F.softplus(h.feats[..., 6:7]))
-                
-            if useTiled:
-                mesh = [Mesh(*tiled_flexible_dual_grid_to_mesh(
-                        coords=v.coords[:, 1:], 
-                        dual_vertices=v.feats, 
-                        intersected_flag=i.feats, 
-                        split_weight=q.feats, 
-                        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-                        grid_size=self.resolution,
-                        tile_size=128, # Adjust this based on your GPU VRAM
-                        train=False
-                    )) for v, i, q in zip(vertices, intersected, quad_lerp)]
-            else:
-                mesh = [Mesh(*flexible_dual_grid_to_mesh(
-                        coords=v.coords[:, 1:], 
-                        dual_vertices=v.feats, 
-                        intersected_flag=i.feats, 
-                        split_weight=q.feats, 
-                        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-                        grid_size=self.resolution,
-                        train=False
-                    )) for v, i, q in zip(vertices, intersected, quad_lerp)]
-                    
-            out_list[0] = mesh
+            out_list[0] = self.mesh_from_grid(h, useTiled)
             return out_list[0] if len(out_list) == 1 else tuple(out_list)
+
+    def mesh_from_grid(self, h, useTiled):
+        if self.low_vram:
+            vertices_feats = chunked_apply(lambda t: (1 + 2 * self.voxel_margin) * F.sigmoid(t[..., 0:3]) - self.voxel_margin, h.feats, self.chunk_size)
+            vertices = h.replace(vertices_feats)
+            intersected = h.replace(h.feats[..., 3:6] > 0)
+            quad_lerp_feats = chunked_apply(lambda t: F.softplus(t[..., 6:7]), h.feats, self.chunk_size)
+            quad_lerp = h.replace(quad_lerp_feats)
+        else:
+            vertices = h.replace((1 + 2 * self.voxel_margin) * F.sigmoid(h.feats[..., 0:3]) - self.voxel_margin)
+            intersected = h.replace(h.feats[..., 3:6] > 0)
+            quad_lerp = h.replace(F.softplus(h.feats[..., 6:7]))
+
+        if useTiled:
+            mesh = [Mesh(*tiled_flexible_dual_grid_to_mesh(
+                    coords=v.coords[:, 1:],
+                    dual_vertices=v.feats,
+                    intersected_flag=i.feats,
+                    split_weight=q.feats,
+                    aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                    grid_size=self.resolution,
+                    tile_size=128, # Adjust this based on your GPU VRAM
+                    train=False
+                )) for v, i, q in zip(vertices, intersected, quad_lerp)]
+        else:
+            mesh = [Mesh(*flexible_dual_grid_to_mesh(
+                    coords=v.coords[:, 1:],
+                    dual_vertices=v.feats,
+                    intersected_flag=i.feats,
+                    split_weight=q.feats,
+                    aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                    grid_size=self.resolution,
+                    train=False
+                )) for v, i, q in zip(vertices, intersected, quad_lerp)]
+        return mesh

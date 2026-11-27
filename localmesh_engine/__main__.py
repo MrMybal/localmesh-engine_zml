@@ -19,6 +19,7 @@ qu'on puisse rediriger le résultat sans que le compte-rendu s'y mélange.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -48,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dos", "--back", dest="dos", type=Path,
                    help="le dos du sujet")
     p.add_argument("--palier", "--tier", dest="palier", default="standard",
-                   choices=["draft", "standard", "high", "max"],
+                   choices=["draft", "standard", "high", "max", "extreme"],
                    help="la recette de qualité (voir docs/RECIPES.md)")
     p.add_argument("--graine", "--seed", dest="graine", type=int, default=-1,
                    help="la graine ; -1 en tire une au hasard")
@@ -58,7 +59,21 @@ def main(argv: list[str] | None = None) -> int:
                    action="store_false",
                    help="garder la texture dessinée, sans y recopier les "
                         "pixels des photos")
+    p.add_argument("--topology", choices=("tri", "quad"), default="tri",
+                   help="type de retopologie")
+    p.add_argument("--remesh-resolution", type=int,
+                   help="résolution du remaillage")
+    p.add_argument("--zml-config", type=Path,
+                   help="configuration des étapes ZML de génération")
     a = p.parse_args(argv)
+    if a.zml_config:
+        from .zml_backend import CONFIG_ENV, read_config
+        try:
+            path = a.zml_config.resolve(strict=True)
+            read_config(path)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            p.error(f"configuration ZML invalide : {exc}")
+        os.environ[CONFIG_ENV] = str(path)
 
     if not a.photo.is_file():
         print("photo introuvable : %s" % a.photo, file=sys.stderr)
@@ -67,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     # L'import est ici, pas en tête : charger le moteur prend plusieurs
     # secondes, et `--help` ne doit pas les payer.
     from . import config
+    from .meshops import FinishSettings
     from .pipeline import Engine, GenerateSettings
 
     vues: dict[str, Path] = {}
@@ -86,12 +102,18 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
-    carte = config.gpu_report()
-    print("carte : %s, %.1f Go" % (carte.name, carte.total_vram_gb), file=sys.stderr)
-    if not config.palier_tenable(a.palier, carte.total_vram_gb):
-        print("le palier %s demande plus de mémoire que cette carte n'en a"
-              % a.palier, file=sys.stderr)
-        return 3
+    moteur = Engine()
+    if moteur.portable:
+        runtime = moteur.zml_runtime
+        print(f"ZML {runtime.backend} ({runtime.pjrt}, {runtime.device}), géométrie CPU",
+              file=sys.stderr)
+    else:
+        carte = config.gpu_report()
+        print("carte : %s, %.1f Go" % (carte.name, carte.total_vram_gb), file=sys.stderr)
+        if not config.palier_tenable(a.palier, carte.total_vram_gb):
+            print("le palier %s demande plus de mémoire que cette carte n'en a"
+                  % a.palier, file=sys.stderr)
+            return 3
 
     sortie = a.vers.resolve()
     sortie.mkdir(parents=True, exist_ok=True)
@@ -101,10 +123,12 @@ def main(argv: list[str] | None = None) -> int:
     def avance(etape: str, part: float) -> None:
         print("  %5.1f%%  %s" % (part * 100, etape), file=sys.stderr, flush=True)
 
-    moteur = Engine()
     reglages = GenerateSettings(images=[a.photo.resolve()], vues=vues,
                                 detail=a.palier, seed=a.graine,
-                                projection_texture=a.projection)
+                                projection_texture=a.projection,
+                                finish=FinishSettings(topology=a.topology,
+                                                      force_remesh=a.remesh_resolution is not None,
+                                                      remesh_resolution=a.remesh_resolution))
     resultat = moteur.generate(reglages, sortie, progress=avance)
 
     print("%s" % resultat.glb_path)

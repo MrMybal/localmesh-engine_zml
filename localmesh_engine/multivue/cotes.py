@@ -79,12 +79,15 @@ def manquants(config) -> list[str]:
     clone le dépôt public installe le paquet publié. Exiger la première
     fermait la porte à la seconde, et rien ne le disait.
     """
+    from ..zml_backend import configured
+
     d = dossier(config)
     absents = []
-    for nom, chemin in (("poids du mesureur", d / "model.safetensors"),
-                        ("description du mesureur", d / "config.json")):
-        if not chemin.exists():
-            absents.append(nom)
+    if configured("da3_base") is None:
+        for nom, chemin in (("poids du mesureur", d / "model.safetensors"),
+                            ("description du mesureur", d / "config.json")):
+            if not chemin.exists():
+                absents.append(nom)
     if not _code_range(d) and not _code_installe():
         absents.append("code du mesureur (depth_anything_3)")
     return absents
@@ -318,6 +321,34 @@ def azimuts_mesures(rapport: dict) -> dict | None:
     return sortie
 
 
+def _paire_zml(runtime, images):
+    import torch
+
+    from depth_anything_3.model.utils.transform import pose_encoding_to_extri_intri
+    from depth_anything_3.utils.geometry import affine_inverse
+    from depth_anything_3.utils.ray_utils import get_extrinsic_from_camray
+
+    h, w = images.shape[-2:]
+    if h % 14 or w % 14:
+        raise ValueError("Le mesureur DA3 demande une grille divisée par 14")
+    rows, cols = (h // 14) * 8, (w // 14) * 8
+    depth_values = 4 * h * w * 2
+    ray_values = 4 * rows * cols * 7
+    result = runtime.execute(
+        "da3_base",
+        [images.detach().float().cpu().numpy()[0]],
+        lambda backend, weights, paths, output: (backend, weights, str(h), str(w), paths[0], output, "1"),
+        (depth_values + ray_values + 36,),
+    )
+    pose = torch.from_numpy(result[-36:].reshape(1, 4, 9))
+    rays = torch.from_numpy(result[depth_values:depth_values + ray_values].reshape(1, 4, rows, cols, 7))
+    direct, _ = pose_encoding_to_extri_intri(pose, (h, w))
+    # The bundled solver estimates a camera from the native rays without loading network weights.
+    indirect, _, _ = get_extrinsic_from_camray(rays[..., :6], rays[..., 6], rows, cols)
+    return {"camera": {"extrinsics": affine_inverse(direct)},
+            "rayon": {"extrinsics": affine_inverse(indirect)[:, :, :3]}}
+
+
 def mesurer(config, vues: dict) -> dict:
     """Mesurer le côté des deux profils sur les quatre vues.
 
@@ -333,6 +364,9 @@ def mesurer(config, vues: dict) -> dict:
     """
     import torch
 
+    from ..zml_backend import configured
+
+    runtime = configured("da3_base")
     d = dossier(config)
     # Le code rangé à côté des poids passe DEVANT l'environnement : c'est la
     # version contre laquelle le moteur a été mesuré. S'il n'est pas là, on
@@ -359,16 +393,22 @@ def mesurer(config, vues: dict) -> dict:
         if images.ndim != 5 or tuple(images.shape[:3]) != (1, 4, 3):
             raise RuntimeError("Le lecteur d'images a rendu %s"
                                % (tuple(images.shape),))
-        modele = _charger(config)
-        images = images.cuda()
-        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            sortie = _paire(modele, images)
-        torch.cuda.synchronize()
+        if runtime is not None:
+            with torch.inference_mode():
+                sortie = _paire_zml(runtime, images)
+        else:
+            modele = _charger(config)
+            images = images.cuda()
+            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+                sortie = _paire(modele, images)
+            torch.cuda.synchronize()
         mesures = {tete: _angles(r, ROLES) for tete, r in sortie.items()}
         rapport = decision(mesures["camera"], mesures["rayon"])
         rapport["angles"] = mesures
         return rapport
     except Exception as exc:                                  # noqa: BLE001
+        if runtime is not None:
+            raise
         return {"decision": "ambiguous", "erreur": repr(exc)}
     finally:
         # LA CARTE EST RENDUE QUOI QU'IL ARRIVE. Cette mesure passe avant les
@@ -376,7 +416,8 @@ def mesurer(config, vues: dict) -> dict:
         # paie tout le reste de la generation.
         del modele, images, sortie
         gc.collect()
-        try:
-            torch.cuda.empty_cache()
-        except Exception:                                     # noqa: BLE001
-            pass
+        if runtime is None or runtime.backend == "cuda":
+            try:
+                torch.cuda.empty_cache()
+            except Exception:                                 # noqa: BLE001
+                pass

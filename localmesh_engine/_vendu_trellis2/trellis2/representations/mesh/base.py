@@ -1,8 +1,6 @@
 from typing import *
 import torch
 from ..voxel import Voxel
-import cumesh
-from flex_gemm.ops.grid_sample import grid_sample_3d
 
 import numpy as np
 
@@ -48,6 +46,8 @@ class Mesh:
         return self.to('cpu')
     
     def fill_holes(self, max_hole_perimeter=3e-2):
+        import cumesh
+
         vertices = self.vertices.cuda()
         faces = self.faces.cuda()
         
@@ -79,6 +79,8 @@ class Mesh:
         self.faces = new_faces.to(self.device)
         
     def remove_faces(self, face_mask: torch.Tensor):
+        import cumesh
+
         vertices = self.vertices.cuda()
         faces = self.faces.cuda()
         
@@ -103,6 +105,8 @@ class Mesh:
         vertices = self.vertices.cuda()
         faces = self.faces.cuda()
         
+        import cumesh
+
         mesh = cumesh.CuMesh()
         mesh.init(vertices, faces)
         mesh.simplify(target, verbose=verbose, options=options)
@@ -262,6 +266,8 @@ class MeshWithVoxel(Mesh, Voxel):
         )
         
     def query_attrs(self, xyz):
+        from flex_gemm.ops.grid_sample import grid_sample_3d
+
         grid = ((xyz - self.origin) / self.voxel_size).reshape(1, -1, 3)
         vertex_attrs = grid_sample_3d(
             self.attrs,

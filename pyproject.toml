@@ -61,8 +61,6 @@ dependencies = [
   # ce que les extensions CUDA et le detourage reclament, et qu'aucune
   # lecture du code ne pouvait deviner
   "zstandard>=0.22",                 # o_voxel lit ses volumes compresses avec
-  "triton>=3.0; sys_platform != 'win32'",
-  "triton-windows>=3.0; sys_platform == 'win32'",
   "kornia>=0.7",                     # exiges par le code distant de
   "timm>=1.0",                       # BiRefNet_HR, charge en trust_remote_code
   # le reste
@@ -72,6 +70,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+portable = ["xatlas==0.0.11", "fast-simplification>=0.1.12,<0.3", "embreex>=4.4,<5"]
+cuda = [
+  "triton>=3.0; sys_platform == 'linux'",
+  "triton-windows>=3.0; sys_platform == 'win32'",
+]
 # LES QUATRE VUES. `natten` est une extension CUDA compilee : elle a des roues
 # officielles pour Linux, et se compile sous Windows. Sans elle, la voie a une
 # seule photo marche toujours.

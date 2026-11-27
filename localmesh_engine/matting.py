@@ -45,6 +45,25 @@ _MATTE_SIZE = 1024
 _MAX_INPUT = 2048
 
 
+def native_alpha(runtime, image):
+    rgb = np.asarray(
+        image.convert("RGB").resize((_MATTE_SIZE, _MATTE_SIZE), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    ) / 255
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    deviation = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    normalized = ((rgb - mean) / deviation).transpose(2, 0, 1)[None]
+    alpha = runtime.execute(
+        "birefnet_hr", [normalized],
+        lambda backend, weights, paths, output: (
+            backend, weights, str(_MATTE_SIZE), str(_MATTE_SIZE), paths[0], output, "1",
+        ),
+        (_MATTE_SIZE, _MATTE_SIZE),
+    )
+    mask = Image.fromarray((np.clip(alpha, 0, 1) * 255).astype(np.uint8))
+    return mask.resize(image.size, Image.Resampling.BILINEAR)
+
+
 class Matter:
     """Lazily-loaded background remover. One instance per process."""
 
@@ -72,6 +91,12 @@ class Matter:
 
     def alpha(self, image: Image.Image) -> Image.Image:
         """Return the subject's alpha as an L-mode image at the input size."""
+        from .zml_backend import configured
+
+        runtime = configured("birefnet_hr")
+        if runtime is not None:
+            return native_alpha(runtime, image)
+
         from torchvision import transforms
 
         model = self.load()

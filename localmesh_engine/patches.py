@@ -87,6 +87,8 @@ def _patch_rembg_dtype() -> None:
     original = cls.__call__
 
     def __call__(self, image):
+        if self.native is not None:
+            return original(self, image)
         try:
             dtype = next(self.model.parameters()).dtype
         except StopIteration:  # pragma: no cover - a model with no parameters

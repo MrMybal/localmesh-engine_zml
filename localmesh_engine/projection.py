@@ -860,7 +860,7 @@ def _recalage_par_relief(V, F, prepa, yaws, poses, elev, rapport: Rapport):
 
 def projeter(maillage, photos=None, *, preparees=None, azimuts=None,
              cotes_surs=None, deformations=None, reglages: Reglages | None = None,
-             jalon=None):
+             jalon=None, device="cuda"):
     """Recopie les vrais pixels des photos sur la texture de `maillage`.
 
     `maillage` : trimesh texturé (UV + baseColorTexture), TEL QU'IL SERA
@@ -901,7 +901,7 @@ def projeter(maillage, photos=None, *, preparees=None, azimuts=None,
         raise ValueError("la photo de face n'a pas de détourage exploitable")
     jalon(0.05)
 
-    dev = "cuda"
+    dev = torch.device(device)
     cote = tex.size[0]
     V = torch.as_tensor(np.asarray(maillage.vertices), dtype=torch.float32, device=dev)
     F = torch.as_tensor(np.asarray(maillage.faces), dtype=torch.int64, device=dev)
@@ -1016,7 +1016,8 @@ def projeter(maillage, photos=None, *, preparees=None, azimuts=None,
         pz["texels_vus"] = int(vu.sum())
         del tx, ty, dans, plat, lui_meme, couvert_ecran, franc, cos, lu, px, py
         del sur_sujet, vu, w, gagne, photo, opaque
-        torch.cuda.empty_cache()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
     jalon(0.92)
     # --- le mélange, en lumière linéaire ---
@@ -1050,7 +1051,8 @@ def projeter(maillage, photos=None, *, preparees=None, azimuts=None,
         mat.image = img
 
     del V, F, UV, N, P, Nt, UVt, meilleur, couleur, peint, alpha, base, out, masque
-    torch.cuda.empty_cache()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
     rapport.duree = time.time() - t0
     log.info("projection : %.1f %% de la surface en vraie photo, face %s "
              "(%s)%s, azimut de la photo %+.0f°, élévation %+.1f°, %d vue(s), "

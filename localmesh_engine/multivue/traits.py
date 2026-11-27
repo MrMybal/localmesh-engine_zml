@@ -42,7 +42,7 @@ def encoder(config, images: dict, poids, taille: int = 512) -> dict:
     from PIL import Image
     from safetensors.torch import load_file
 
-    from .champ.model.naf import NAF
+    from ..zml_backend import configured
 
     roles = list(images)
     carre = {}
@@ -54,47 +54,57 @@ def encoder(config, images: dict, poids, taille: int = 512) -> dict:
     sortie = {role: {} for role in roles}
 
     # --- 1. l'encodeur d'image -------------------------------------------
-    extracteur = config.trellis("modules.image_feature_extractor").DinoV3FeatureExtractor(
-        str(config.MODELS_ROOT / "facebook" / "dinov3-vitl16-pretrain-lvd1689m"),
-        image_size=taille)
-    extracteur.model = extracteur.model.to(dtype=torch.bfloat16, device="cuda").eval()
-    attendu = (1, 5 + (taille // _TUILE) ** 2, 1024)
-    for role in roles:
-        tenseur = torch.from_numpy(carre[role].transpose(2, 0, 1).copy())[None].cuda()
-        with torch.inference_mode():
-            traits = extracteur(tenseur)
-        tableau = traits.float().cpu().numpy()
-        if tableau.shape != attendu or not np.isfinite(tableau).all():
-            raise RuntimeError(
-                "View %s: image encoder returned %s, expected %s"
-                % (role, tableau.shape, attendu))
-        sortie[role]["jetons"] = tableau
-        del traits, tenseur, tableau
-    del extracteur
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    # --- 2. le réseau de champ -------------------------------------------
-    champ = NAF().eval()
-    champ.load_state_dict(load_file(str(poids.champ)), strict=True)
-    champ = champ.cuda()
-    for role in roles:
-        image = torch.from_numpy(carre[role].transpose(2, 0, 1).copy())[None].cuda()
-        with torch.inference_mode():
-            requetes = champ.image_encoder(image, output_size=_REQUETES)
-        torch.cuda.synchronize()
-        if tuple(requetes.shape) != (1, 256) + _REQUETES:
-            raise RuntimeError(
-                "View %s: field network returned %s" % (role, tuple(requetes.shape)))
-        if not bool(torch.isfinite(requetes).all()):
-            raise RuntimeError("View %s: field network returned non-finite values" % role)
-        sortie[role]["requetes"] = requetes.cpu().numpy()
-        del image, requetes
+    if (dino := configured("dinov3")) is not None:
+        for role in roles:
+            sortie[role]["jetons"] = dino.image_tokens(carre[role])
+    else:
+        extracteur = config.trellis("modules.image_feature_extractor").DinoV3FeatureExtractor(
+            str(config.MODELS_ROOT / "facebook" / "dinov3-vitl16-pretrain-lvd1689m"),
+            image_size=taille)
+        extracteur.model = extracteur.model.to(dtype=torch.bfloat16, device="cuda").eval()
+        attendu = (1, 5 + (taille // _TUILE) ** 2, 1024)
+        for role in roles:
+            tenseur = torch.from_numpy(carre[role].transpose(2, 0, 1).copy())[None].cuda()
+            with torch.inference_mode():
+                traits = extracteur(tenseur)
+            tableau = traits.float().cpu().numpy()
+            if tableau.shape != attendu or not np.isfinite(tableau).all():
+                raise RuntimeError(
+                    "View %s: image encoder returned %s, expected %s"
+                    % (role, tableau.shape, attendu))
+            sortie[role]["jetons"] = tableau
+            del traits, tenseur, tableau
+        del extracteur
         gc.collect()
         torch.cuda.empty_cache()
-    del champ
-    gc.collect()
-    torch.cuda.empty_cache()
+
+    # --- 2. le réseau de champ -------------------------------------------
+    if (naf := configured("naf")) is not None:
+        for role in roles:
+            sortie[role]["requetes"] = naf.queries(carre[role])
+    else:
+        from .champ.model.naf import NAF
+
+        champ = NAF().eval()
+        champ.load_state_dict(load_file(str(poids.champ)), strict=True)
+        champ = champ.cuda()
+        for role in roles:
+            image = torch.from_numpy(carre[role].transpose(2, 0, 1).copy())[None].cuda()
+            with torch.inference_mode():
+                requetes = champ.image_encoder(image, output_size=_REQUETES)
+            torch.cuda.synchronize()
+            if tuple(requetes.shape) != (1, 256) + _REQUETES:
+                raise RuntimeError(
+                    "View %s: field network returned %s" % (role, tuple(requetes.shape)))
+            if not bool(torch.isfinite(requetes).all()):
+                raise RuntimeError("View %s: field network returned non-finite values" % role)
+            sortie[role]["requetes"] = requetes.cpu().numpy()
+            del image, requetes
+            gc.collect()
+            torch.cuda.empty_cache()
+        del champ
+        gc.collect()
+        torch.cuda.empty_cache()
     return sortie
 
 

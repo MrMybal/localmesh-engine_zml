@@ -111,6 +111,8 @@ def render_turntable(
     views: Iterable[float] = (30.0, 120.0, 210.0, 300.0),
     resolution: int = 512,
     background: float = 0.09,
+    *,
+    device: str = "cuda",
 ) -> Path:
     """Render `views` azimuths side by side into one PNG contact sheet."""
     import trimesh
@@ -125,7 +127,7 @@ def render_turntable(
     radius = float(np.linalg.norm(v.max(0) - v.min(0))) / 2
     v = v - centre
 
-    dev = "cuda"
+    dev = torch.device(device)
     # nvdiffrast antialiased the outline analytically, from the geometry. There
     # is no cheap equivalent in plain PyTorch, so the frame is rendered larger
     # and averaged down instead - a few tenths of a second on a thumbnail, and

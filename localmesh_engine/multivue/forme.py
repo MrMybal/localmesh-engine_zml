@@ -25,6 +25,8 @@ from pathlib import Path
 
 from .cameras import nominal_queries
 from .naf_echantillon import sample_naf_features
+from ..zml_backend import SparseLatentFlow, configured, sample_flow
+from ..zml_sparse_vae import configured_vae
 from .poids_meta import materialize_rotary_frequencies
 from .repere import decoded_to_local
 from .structure import ROLES, _role_projete
@@ -148,19 +150,24 @@ def _conditionner(traits, coords, parite, taille, geometrie, azimuts=None,
                        FORCE_VISIBILITE if force is None else force, cote,
                        azimuts=azimuts)
     projete = globaux = None
+    naf = configured("naf")
     for indice, role in enumerate(ROLES):
-        jetons = torch.from_numpy(traits[role]["jetons"]).cuda()
+        jetons = torch.from_numpy(traits[role]["jetons"]).to(coords.device)
         carte = jetons[:, 5:].reshape(1, cote, cote, 1024).permute(0, 3, 1, 2).contiguous()
         grille = nominal_queries(
             coords, role if azimuts else _role_projete(role, parite),
             grid_resolution=cote, image_resolution=taille,
             image_transform=(geometrie or {}).get(role),
             azimut=(azimuts or {}).get(role))
-        requetes = torch.from_numpy(traits[role]["requetes"]).cuda()
+        requetes = traits[role]["requetes"]
         with torch.inference_mode():
             basse = F.grid_sample(carte, grille[None, :, None], align_corners=False,
                                   padding_mode="border")[0, :, :, 0].T
-            haute = sample_naf_features(requetes, carte, grille)
+            if naf is None:
+                haute = sample_naf_features(torch.from_numpy(requetes).to(carte.device), carte, grille)
+            else:
+                sampled = naf.sample(requetes, carte.cpu().numpy(), grille.float().cpu().numpy())
+                haute = torch.from_numpy(sampled).to(carte.device)
             vue = torch.cat((basse, haute), 1)
         # Le poids porte sur les traits PROJETÉS, pas sur les jetons globaux :
         # ces cinq-là disent ce qu'EST l'objet, pas où sont ses morceaux.
@@ -169,7 +176,8 @@ def _conditionner(traits, coords, parite, taille, geometrie, azimuts=None,
         globaux = jetons[:, :5].clone() if globaux is None else globaux + jetons[:, :5]
         del jetons, carte, grille, requetes, basse, haute, vue
         gc.collect()
-        torch.cuda.empty_cache()
+        if coords.is_cuda:
+            torch.cuda.empty_cache()
     # Les poids somment déjà à 1 sur les vues : la somme pondérée EST la
     # moyenne. Les jetons globaux, eux, restent une moyenne ordinaire.
     globaux.div_(len(ROLES))
@@ -180,7 +188,7 @@ def _conditionner(traits, coords, parite, taille, geometrie, azimuts=None,
 def maillage(config, traits_par_taille: dict, cellules, poids, graine: int,
              parite: dict, recette: dict, geometrie: dict | None = None,
              azimuts: dict | None = None, force: float | None = None,
-             pas: int | None = None):
+             pas: int | None = None, *, device="cuda", return_latent=False, max_rows=None):
     """Descendre la forme et rendre le maillage brut.
 
     `traits_par_taille` porte les traits encodés pour 512 et pour 1024.
@@ -197,7 +205,7 @@ def maillage(config, traits_par_taille: dict, cellules, poids, graine: int,
     creux = config.trellis("modules.sparse")
     samplers = config.trellis("pipelines.samplers.flow_euler")
 
-    coords = torch.from_numpy(cellules).cuda()
+    coords = torch.from_numpy(cellules).to(device)
     if coords.shape[1] != 4:
         raise ValueError("Cells must carry a batch index")
 
@@ -207,12 +215,16 @@ def maillage(config, traits_par_taille: dict, cellules, poids, graine: int,
             traits_par_taille[taille], coords, parite, taille, geometrie,
             azimuts, force)
 
-        params = json.loads(Path(fichier).with_suffix(".json").read_text())["args"]
-        with torch.device("meta"):
-            modele = models.SLatFlowModel(**params)
-        modele.load_state_dict(load_file(str(fichier)), strict=True, assign=True)
-        materialize_rotary_frequencies(modele)
-        modele = modele.eval().cuda()
+        runtime = configured(f"shape_multiview_{taille}")
+        if runtime is not None:
+            modele = SparseLatentFlow(runtime, "shape_multiview", taille)
+        else:
+            params = json.loads(Path(fichier).with_suffix(".json").read_text())["args"]
+            with torch.device("meta"):
+                modele = models.SLatFlowModel(**params)
+            modele.load_state_dict(load_file(str(fichier)), strict=True, assign=True)
+            materialize_rotary_frequencies(modele)
+            modele = modele.eval().cuda()
 
         positif = {"global": globaux,
                    "proj": creux.SparseTensor(feats=projete, coords=coords)}
@@ -220,26 +232,32 @@ def maillage(config, traits_par_taille: dict, cellules, poids, graine: int,
                    "proj": creux.SparseTensor(feats=torch.zeros_like(projete),
                                               coords=coords)}
         torch.manual_seed(graine)
-        bruit = creux.SparseTensor(feats=torch.randn(len(coords), 32).cuda(),
+        bruit = creux.SparseTensor(feats=torch.randn(len(coords), 32).to(device),
                                    coords=coords)
         reglages = dict(recette["forme"], steps=PAS if pas is None else pas)
         with torch.inference_mode():
-            latent = samplers.FlowEulerGuidanceIntervalSampler(sigma_min=1e-5).sample(
-                modele, bruit, cond=positif, neg_cond=negatif, **reglages,
+            latent = sample_flow(
+                samplers.FlowEulerGuidanceIntervalSampler(sigma_min=1e-5), modele, bruit, cond=positif, neg_cond=negatif, **reglages,
                 dino_lock=0, verbose=False).samples
             norme = recette["normalisation_forme"]
             latent = (latent
-                      * torch.tensor(norme["std"], device="cuda")[None]
-                      + torch.tensor(norme["mean"], device="cuda")[None])
-        torch.cuda.synchronize()
+                      * torch.tensor(norme["std"], device=device)[None]
+                      + torch.tensor(norme["mean"], device=device)[None])
+        if coords.is_cuda:
+            torch.cuda.synchronize()
+        if return_latent and taille == 1024:
+            return latent
 
         del modele, positif, negatif, globaux, projete, bruit
         gc.collect()
-        torch.cuda.empty_cache()
+        if coords.is_cuda:
+            torch.cuda.empty_cache()
 
-        decodeur = models.from_pretrained(str(
-            config.MODELS_ROOT / "TRELLIS.2-4B" / "ckpts_fp8"
-            / "shape_dec_next_dc_f16c32_fp8")).eval().cuda()
+        decodeur = configured_vae("shape_decode")
+        if decodeur is None:
+            decodeur = models.from_pretrained(str(
+                config.MODELS_ROOT / "TRELLIS.2-4B" / "ckpts_fp8"
+                / "shape_dec_next_dc_f16c32_fp8")).eval().cuda()
         # SANS CES DEUX LIGNES, LE DECODEUR REND UN MAILLAGE VIDE. Il porte
         # une resolution interne qui doit s'accorder a celle du latent ; sans
         # elle, rien n'echoue franchement, on recoit zero face et l'erreur
@@ -252,7 +270,7 @@ def maillage(config, traits_par_taille: dict, cellules, poids, graine: int,
                 coords = torch.cat(
                     (surface[:, :1], ((surface[:, 1:] + .5) / 512 * 63).round().int()),
                     1).unique(dim=0).contiguous()
-                plafond = plafond_cellules()
+                plafond = plafond_cellules() if max_rows is None else max_rows
                 if len(coords) > plafond:
                     # LE REFUS DIT CE QU'IL FAUT POUR S'EN SORTIR. L'ancienne
                     # phrase conseillait « un palier plus léger » — un conseil
@@ -287,7 +305,8 @@ def maillage(config, traits_par_taille: dict, cellules, poids, graine: int,
                 del maillages
         del decodeur, latent
         gc.collect()
-        torch.cuda.empty_cache()
+        if coords.is_cuda:
+            torch.cuda.empty_cache()
 
     if sortie is None:
         raise RuntimeError("The fine pass produced no mesh")
